@@ -226,6 +226,31 @@ real voiceprints when `SPEAKERS_DATA` points at a file of exported voiceprints
    and (for device audio) the screen-capture prompt.
 3. Switch to any app. Drag the caption box up or down; tap ✕ or the notification to stop.
 
+## Device audio without the screen-sharing question
+
+Android has no sound-only permission: an app can hear other apps' sound only through screen
+capture (`MediaProjection` with `AudioPlaybackCapture`), so Android asks "share your screen?"
+each time device-audio captions start. Live Caption uses only the sound; it never creates a
+virtual display, so nothing on the screen is recorded. (Microphone mode needs no such question,
+but it hears the room rather than the phone's own sound.)
+
+Android skips the question for an app whose "project media" app op is allowed. An app can't
+allow it for itself, but you can, once, from a computer with USB or wireless debugging:
+
+```
+adb shell appops set com.livecaption.app PROJECT_MEDIA allow
+```
+
+Afterwards **Start captions** goes straight to captions, and the settings screen says the
+question is off. Android may still show its screen-sharing icon while captions run. The setting
+lets Live Caption start capture without asking until you undo it (or uninstall the app):
+
+```
+adb shell appops set com.livecaption.app PROJECT_MEDIA default
+```
+
+The settings screen shows the right command under **Audio source**; tap it to copy it.
+
 ## Known limits
 
 - **Blocked apps**: apps can opt out of audio capture. Phone/VoIP calls and some streaming and
@@ -247,6 +272,7 @@ real voiceprints when `SPEAKERS_DATA` points at a file of exported voiceprints
 | File | Role |
 | --- | --- |
 | `MainActivity` | Settings screen, permission flow, voice check and preview |
+| `CapturePrompt` | Whether Android's screen-sharing question is turned off, and the adb commands |
 | `CaptionService` | Foreground service: capture → recognise/translate → overlay and voice |
 | `CaptionOverlay` | Floating, draggable subtitle window and its toolbar (pause, voice, size, style, lock…) |
 | `SubtitleView` | The caption box: styles, outlined text, newest lines at the bottom, status dot |

@@ -2,11 +2,16 @@ package com.livecaption.app
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
+import android.text.style.TypefaceSpan
 import android.os.Bundle
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
@@ -19,6 +24,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
+import androidx.core.text.buildSpannedString
+import androidx.core.text.inSpans
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
@@ -83,6 +90,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** The adb command at the end of the device-audio hint, for the copy button. */
+    private var captureCommand = ""
+
+    /**
+     * Explains the audio source. For device audio that includes Android's screen-sharing
+     * question and the adb command that turns it off (or, once off, back on). Checked again
+     * on every return to the app, e.g. after running adb.
+     */
+    private fun updateAudioSourceHint() = with(binding) {
+        if (prefs.useMicrophone) {
+            audioSourceHint.setText(R.string.source_mic_hint)
+            return@with
+        }
+        val skipped = CapturePrompt.isSkipped(this@MainActivity)
+        captureCommand = if (skipped) CapturePrompt.resetCommand(packageName) else CapturePrompt.allowCommand(packageName)
+        audioSourceHint.text = buildSpannedString {
+            append(getString(R.string.source_device_hint))
+            append("\n\n")
+            append(getString(if (skipped) R.string.capture_prompt_skipped else R.string.capture_prompt_hint))
+            append("\n")
+            val copy = object : ClickableSpan() {
+                override fun onClick(widget: View) = copyCaptureCommand()
+            }
+            inSpans(TypefaceSpan("monospace"), copy) { append(captureCommand) }
+            append("\n")
+            append(getString(R.string.tap_to_copy))
+        }
+    }
+
+    private fun copyCaptureCommand() {
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.copy_command), captureCommand))
+        // Android 13 and later confirm copies themselves.
+        if (Build.VERSION.SDK_INT < 33) toast(R.string.command_copied)
+    }
+
     override fun onStart() {
         super.onStart()
         // The user may have just installed a voice in the text-to-speech settings.
@@ -91,6 +134,8 @@ class MainActivity : AppCompatActivity() {
         loadSubtitleSettings()
         // Opening the app is a way out of locked captions.
         if (CaptionState.locked.value) CaptionService.unlock(this)
+        // The screen-sharing question may have been turned on or off over adb meanwhile.
+        updateAudioSourceHint()
     }
 
     override fun onStop() {
@@ -133,11 +178,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         audioSource.check(if (prefs.useMicrophone) R.id.sourceMic else R.id.sourceDevice)
-        audioSourceHint.setText(if (prefs.useMicrophone) R.string.source_mic_hint else R.string.source_device_hint)
+        audioSourceHint.movementMethod = LinkMovementMethod.getInstance() // the tappable adb command
+        updateAudioSourceHint()
         audioSource.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             prefs.useMicrophone = checkedId == R.id.sourceMic
-            audioSourceHint.setText(if (prefs.useMicrophone) R.string.source_mic_hint else R.string.source_device_hint)
+            updateAudioSourceHint()
         }
 
         voiceEnabled.isChecked = prefs.voiceEnabled

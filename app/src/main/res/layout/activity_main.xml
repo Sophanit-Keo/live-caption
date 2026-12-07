@@ -225,6 +225,7 @@
             android:layout_marginBottom="24dp"
             android:textAppearance="?attr/textAppearanceBodySmall" />
 
+
         <!-- Spoken translation -->
 
         <TextView

@@ -22,6 +22,11 @@
     <string name="source_device">Device audio</string>
     <string name="source_mic">Microphone</string>
     <string name="source_device_hint">Translates whatever is playing on the phone. Some apps (calls, certain streaming and music apps) block audio capture — use Microphone for those.</string>
+    <string name="capture_prompt_hint">Android asks to share your screen first, because that is the only way it lets an app hear other apps\' sound. Live Caption uses only the sound and never records the screen. To stop Android asking every time, run this once from a computer with USB debugging on (Live Caption can then start capture without asking, until you undo it):</string>
+    <string name="capture_prompt_skipped">Android won\'t ask to share your screen: the question is turned off for Live Caption. To have it ask again, run this from a computer:</string>
+    <string name="copy_command">adb command</string>
+    <string name="tap_to_copy">Tap the command to copy it.</string>
+    <string name="command_copied">Command copied</string>
     <string name="source_mic_hint">Translates speech around you, for example the person you are talking to. Wear headphones to hear the translation privately.</string>
 
     <string name="voice_section">Spoken translation</string>

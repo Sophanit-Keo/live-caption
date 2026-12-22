@@ -41,6 +41,7 @@ class DownloadService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var job: Job? = null
     private var latestStart = 0
+    private val isConnected get() = ConnectionWatch(this).connection.value.exists
     private val wakeLock by lazy {
         getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LiveCaption:download")
             .apply { setReferenceCounted(false) }
@@ -68,7 +69,7 @@ class DownloadService : Service() {
                 throw e
             } catch (e: Exception) {
                 Log.w("DownloadService", "Download failed", e)
-                val message = e.message ?: e.javaClass.simpleName
+                val message = if (isConnected) e.message ?: e.javaClass.simpleName else getString(R.string.no_connection)
                 val text = getString(R.string.download_failed, message)
                 Toast.makeText(this@DownloadService, text, Toast.LENGTH_LONG).show()
                 DownloadStatus.Failed(what, message)
@@ -89,7 +90,7 @@ class DownloadService : Service() {
                 getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(what, percent))
             }
         }
-        if (!ConnectionWatch(this@DownloadService).connection.value.exists) throw IOException(getString(R.string.no_connection))
+        if (!isConnected) throw IOException("No connection to start with")
         wakeLock.acquire(LONGEST_MS)
         OfflineModels.download(checkNotNull(OfflineModels(this@DownloadService).forSpeech(source, target))) { progress.value = it }
         showing.cancel()

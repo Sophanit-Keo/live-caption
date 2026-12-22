@@ -26,7 +26,13 @@ class LiveTranslateSession(
     private val listener: Listener,
     /** Optional guidance for the interpreter, e.g. what is being watched. */
     private val systemInstruction: String? = null,
+    private val model: Model = MODELS.first(),
+    /** One of Google's preset voices for everything, or null to imitate each speaker's voice. */
+    private val voiceName: String? = null,
 ) : WebSocketListener() {
+
+    /** A Live Translate model, and whether it can speak with [presetVoices]. */
+    data class Model(val id: String, val presetVoices: Boolean)
 
     interface Listener {
         fun onReady(session: LiveTranslateSession)
@@ -42,6 +48,10 @@ class LiveTranslateSession(
     }
 
     @Volatile var isReady = false
+        private set
+
+    /** The connection itself failed (no network, or it was cut off): Google didn't refuse anything. */
+    @Volatile var unreachable = false
         private set
 
     @Volatile private var closedByUs = false
@@ -89,8 +99,12 @@ class LiveTranslateSession(
                 "translationConfig",
                 JSONObject().put("targetLanguageCode", targetLanguage).put("echoTargetLanguage", false),
             )
+        if (voiceName != null && model.presetVoices) {
+            val voice = JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voiceName))
+            generationConfig.put("speechConfig", JSONObject().put("voiceConfig", voice))
+        }
         val setup = JSONObject()
-            .put("model", "models/$MODEL")
+            .put("model", "models/${model.id}")
             .put("inputAudioTranscription", JSONObject())
             .put("outputAudioTranscription", JSONObject())
             .put("generationConfig", generationConfig)
@@ -116,11 +130,11 @@ class LiveTranslateSession(
             return
         }
         if (message.has("setupComplete")) {
-            val pending = synchronized(early) {
-                isReady = true
-                early.toList().also { early.clear() }
+            synchronized(early) {
+                early.forEach { socket?.send(it) }
+                early.clear()
+                isReady = true // Only now, so that newer audio can't overtake it.
             }
-            pending.forEach { socket?.send(it) }
             listener.onReady(this)
         }
         message.optJSONObject("serverContent")?.let(::handleContent)
@@ -163,7 +177,10 @@ class LiveTranslateSession(
             closedByUs -> null
             response != null -> "Gemini Live refused the connection (HTTP ${response.code})" +
                 (runCatching { response.body?.string() }.getOrNull()?.let { Gemini.parseError(it) }?.let { ": $it" } ?: "")
-            else -> t.message ?: "Connection to Gemini Live failed"
+            else -> {
+                unreachable = true
+                t.message ?: "Connection to Gemini Live failed"
+            }
         }
         finish(error)
     }
@@ -178,14 +195,18 @@ class LiveTranslateSession(
         reason.takeIf { it.isNotBlank() } ?: "Gemini Live closed the connection (code $code)"
 
     companion object {
-        const val MODEL = "gemini-3.5-live-translate-preview"
+        /** Tried in order. Gemini 4 starts speaking in about half the time of its predecessor. */
+        val MODELS = listOf(
+            Model("gemini-4-live-translate", presetVoices = true),
+            Model("gemini-3.5-live-translate-preview", presetVoices = false),
+        )
         const val ENDPOINT =
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
         const val INPUT_MIME = "audio/pcm;rate=16000"
         const val OUTPUT_SAMPLE_RATE = 24_000
 
-        /** About two seconds of 100 ms chunks. */
-        private const val MAX_EARLY_CHUNKS = 20
+        /** Five seconds of 100 ms chunks: speech during a slow (re)connection is translated a little late. */
+        private const val MAX_EARLY_CHUNKS = 50
 
         fun parseSampleRate(mimeType: String): Int =
             Regex("rate=(\\d+)").find(mimeType)?.groupValues?.get(1)?.toIntOrNull() ?: OUTPUT_SAMPLE_RATE
@@ -202,14 +223,17 @@ class LiveTranslateSession(
 
 /**
  * Keeps a Gemini Live Translate session running for as long as captions are on: Google ends
- * each connection after about ten minutes (announced by a GoAway message), so a new session is
- * opened in advance and audio switches over once it is ready. Dropped connections are retried.
+ * each connection after an hour (announced by a GoAway message), so a new session is opened in
+ * advance and audio switches over once it is ready. Dropped connections are retried, and speech
+ * heard meanwhile is kept for the new one. A model this key can't use is replaced by the next.
  * Every method and callback runs on [scope]'s thread, except [sendAudio].
  */
 class LiveTranslator(
     private val scope: CoroutineScope,
-    private val sessionFactory: (LiveTranslateSession.Listener) -> LiveTranslateSession,
+    private val sessionFactory: (LiveTranslateSession.Listener, LiveTranslateSession.Model) -> LiveTranslateSession,
     private val events: Events,
+    private val pauseClosesAfterMs: Long = PAUSE_CLOSES_AFTER_MS,
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
     interface Events {
         fun onConnected()
@@ -227,10 +251,20 @@ class LiveTranslator(
     @Volatile private var active: LiveTranslateSession? = null
     private var standby: LiveTranslateSession? = null
     private val retiring = mutableSetOf<LiveTranslateSession>()
+    private var models = LiveTranslateSession.MODELS
+
+    /** Why the best model can't be used, if it can't. */
+    private var unavailable: String? = null
     private var everReady = false
+    private var readyAt = 0L
     private var failures = 0
     private var stopped = false
+    private var paused = false
+
+    /** Settings changed while [active] was connecting. */
+    private var outdated = false
     private var retryJob: Job? = null
+    private var idleJob: Job? = null
 
     fun start() {
         active = open()
@@ -241,30 +275,68 @@ class LiveTranslator(
         active?.sendAudio(pcm)
     }
 
-    /** Audio stops for a while (paused); see [LiveTranslateSession.endAudioStream]. */
-    fun endAudioStream() {
+    /**
+     * No audio for a while. Google closes connections that are idle for two minutes, so a long
+     * pause ends the connection, and [resume] opens a new one.
+     */
+    fun pause() {
+        if (paused) return
+        paused = true
         active?.endAudioStream()
+        idleJob = scope.launch {
+            delay(pauseClosesAfterMs)
+            disconnect()
+        }
+    }
+
+    fun resume() {
+        if (!paused) return
+        paused = false
+        idleJob?.cancel()
+        if (active == null && !stopped) {
+            events.onReconnecting()
+            active = open()
+        }
+    }
+
+    /** Settings changed: opens a session with the new ones and switches over without a gap. */
+    fun renew() {
+        if (paused) return disconnect()
+        if (active?.isReady != true) {
+            outdated = true
+            return
+        }
+        standby?.close()
+        standby = open()
     }
 
     fun stop() {
         stopped = true
-        retryJob?.cancel()
-        listOfNotNull(active, standby).plus(retiring).forEach { it.close() }
-        active = null
-        standby = null
+        idleJob?.cancel()
+        disconnect()
+        retiring.forEach { it.close() }
         retiring.clear()
     }
 
-    private fun open(): LiveTranslateSession = sessionFactory(listener).also { it.start() }
+    private fun disconnect() {
+        retryJob?.cancel()
+        listOfNotNull(active, standby).forEach { it.close() }
+        active = null
+        standby = null
+    }
+
+    private fun create(): LiveTranslateSession = sessionFactory(listener, models.first())
+
+    private fun open(): LiveTranslateSession = create().also { it.start() }
 
     private fun handleReady(session: LiveTranslateSession) {
-        failures = 0
         if (session === standby) {
             // Switch audio to the new session; let the old one finish speaking, then close it.
             val old = active
             active = session
             standby = null
             if (old != null) {
+                old.endAudioStream()
                 retiring += old
                 scope.launch {
                     delay(RETIRE_AFTER_MS)
@@ -274,7 +346,12 @@ class LiveTranslator(
         }
         if (session === active) {
             everReady = true
+            readyAt = clock()
             events.onConnected()
+            if (outdated) {
+                outdated = false
+                renew()
+            }
         }
     }
 
@@ -286,32 +363,41 @@ class LiveTranslator(
         }
         if (session !== active) return
         active = null
-        if (error == null) return
+        if (error == null || paused) return
         standby?.let {
             // A replacement is already connecting (after a GoAway): it takes over.
             active = it
             standby = null
             return
         }
-        if (!everReady && !wasReady) {
-            // The very first connection was refused: a wrong key, an unsupported language, no quota…
-            events.onFatal(error)
+        if (models.size > 1 && UNAVAILABLE.containsMatchIn(error)) {
+            if (unavailable == null) unavailable = error
+            models = models.drop(1)
+            if (everReady) events.onReconnecting()
+            active = open()
             return
         }
+        if (!everReady && !session.unreachable) {
+            // The very first connection was refused: a wrong key, an unsupported language, no quota…
+            events.onFatal(unavailable ?: error)
+            return
+        }
+        if (wasReady && clock() - readyAt >= STABLE_AFTER_MS) failures = 0
         failures++
-        if (failures > MAX_RETRIES) {
-            events.onFatal(error)
+        if (failures > if (everReady) MAX_RETRIES else MAX_FIRST_RETRIES) {
+            events.onFatal(unavailable ?: error)
             return
         }
         events.onReconnecting()
+        val next = create().also { active = it } // Keeps what is said until it is connected.
         retryJob = scope.launch {
             delay(minOf(MAX_RETRY_DELAY_MS, 1_000L shl (failures - 1)))
-            if (!stopped && active == null) active = open()
+            next.start()
         }
     }
 
     private fun handleGoAway(session: LiveTranslateSession) {
-        if (session === active && standby == null && !stopped) standby = open()
+        if (session === active && standby == null && !stopped && !paused) standby = open()
     }
 
     private val listener = object : LiveTranslateSession.Listener {
@@ -338,19 +424,34 @@ class LiveTranslator(
 
     companion object {
         private const val MAX_RETRIES = 5
+
+        /** Without any connection so far, captions soon say what is wrong instead. */
+        private const val MAX_FIRST_RETRIES = 2
         private const val MAX_RETRY_DELAY_MS = 15_000L
         private const val RETIRE_AFTER_MS = 4_000L
+
+        /** A connection that lasted this long was fine: the next failure is a new problem. */
+        private const val STABLE_AFTER_MS = 20_000L
+        private const val PAUSE_CLOSES_AFTER_MS = 60_000L
+
+        /** Refusals that concern only this model; quotas are counted per model too. */
+        private val UNAVAILABLE = Regex("not found|not supported|not available|quota", RegexOption.IGNORE_CASE)
 
         fun url(apiKey: String) = "${LiveTranslateSession.ENDPOINT}?key=$apiKey"
 
         /**
-         * Translation guidance from the user's description of what they are watching. Live
-         * Translate only accepts guidance about the translation itself (terms, register).
+         * Translation guidance from what the user is watching, their own words and the tone they
+         * chose. Live Translate only accepts guidance about the translation itself.
          */
-        fun instructionFor(topic: String, targetName: String): String? =
-            topic.trim().takeIf { it.isNotEmpty() }?.let {
-                "The audio is from: $it. Translate it into natural spoken $targetName, " +
-                    "keeping names and specialist terms accurate."
+        fun instructionFor(style: TranslationStyle, targetName: String): String? {
+            val topic = style.topic.trim()
+            val rules = style.rules()
+            if (topic.isEmpty() && rules.isEmpty()) return null
+            return buildString {
+                if (topic.isNotEmpty()) append("The audio is from: $topic. ")
+                append("Translate it into natural spoken $targetName, keeping names and specialist terms accurate.")
+                if (rules.isNotEmpty()) append(' ').append(rules)
             }
+        }
     }
 }

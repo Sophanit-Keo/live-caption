@@ -20,6 +20,8 @@ import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.TimeUnit
@@ -127,6 +129,33 @@ class HeadphoneMonitor(context: Context) {
     }
 }
 
+/** Speaks finished translations one after the other. Main thread only. */
+interface TranslationVoice {
+    /** [voice] is who said the sentence, to speak it in a similar voice; [hurry] is the least speed. */
+    fun speak(text: String, voice: VoiceType = VoiceType.UNKNOWN, hurry: Float = 1f)
+
+    val isSpeaking: Boolean
+
+    /** Stops talking and forgets waiting sentences. */
+    fun stop()
+
+    fun close()
+}
+
+/** Plays speech that arrives in pieces (16-bit mono PCM). Any thread. */
+interface AudioSink {
+    fun enqueue(pcm: ByteArray)
+
+    /** Drops everything not yet heard. */
+    fun flush()
+
+    /** Milliseconds of speech waiting to be heard, at normal speed. */
+    fun backlogMs(): Long
+
+    /** Plays this much faster or slower from now on (1 = normal). */
+    fun setSpeed(speed: Float)
+}
+
 /** Result of looking for a text-to-speech voice for a language. */
 sealed interface VoiceLookup {
     /** [tts] is initialised with the language set; the caller owns it. */
@@ -141,76 +170,103 @@ sealed interface VoiceLookup {
 /**
  * Speaks translated sentences with the phone's text-to-speech engine. The next sentence is
  * handed to the engine while the current one is still playing, so there is no gap between
- * them; anything beyond that waits in a [SpeechQueue] that keeps only the newest sentences.
+ * them; anything beyond that waits in a [SpeechQueue], which sets the pace.
  */
 class TtsVoice(
     private val tts: TextToSpeech,
     rate: Float,
+    private val clock: () -> Long,
     private val onSpeaking: (Boolean) -> Unit,
-) {
+) : TranslationVoice {
     /** Normal speech rate chosen by the user (1 = normal); can change while speaking. */
     var baseRate: Float = rate
 
     /** Speak lower for men and higher for women and children. */
     var matchVoice: Boolean = true
 
-    private class Utterance(val text: String, val voice: VoiceType)
+    private class Utterance(val text: String, val voice: VoiceType, val hurry: Float)
 
-    private val queue = SpeechQueue<Utterance> { it.text.isBlank() }
+    /** A sentence in the engine, spoken at [speed] and expected to take [expectedMs]. */
+    private class Spoken(val text: String, val speed: Float, val expectedMs: Long) {
+        var startedAt: Long? = null
+    }
+
+    private val time = SpeakingTime()
+    private val queue = SpeechQueue<Utterance> { time.of(it.text) }
     private val main = Handler(Looper.getMainLooper())
-    private val inEngine = LinkedHashSet<String>()
+    private val inEngine = LinkedHashMap<String, Spoken>()
     private var nextId = 0
 
     init {
         tts.setAudioAttributes(VoiceAudio.attributes)
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) = Unit
+            override fun onStart(utteranceId: String?) {
+                val now = clock()
+                main.post { inEngine[utteranceId]?.startedAt = now }
+            }
+
             override fun onDone(utteranceId: String?) {
-                main.post { finished(utteranceId) }
+                val now = clock()
+                main.post { finished(utteranceId, now) }
             }
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                main.post { finished(utteranceId) }
+                main.post { finished(utteranceId, null) }
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
-                main.post { finished(utteranceId) }
+                main.post { finished(utteranceId, null) }
             }
         })
     }
 
-    /** Main thread only. [voice] is who said the sentence, to speak it in a matching pitch. */
-    fun speak(text: String, voice: VoiceType = VoiceType.UNKNOWN) {
-        queue.add(Utterance(text, voice))
+    override fun speak(text: String, voice: VoiceType, hurry: Float) {
+        if (text.isBlank()) return
+        queue.add(Utterance(text, voice, hurry))
+        pump()
+        queue.trim(aheadMs())
+    }
+
+    override val isSpeaking: Boolean get() = inEngine.isNotEmpty()
+
+    /** [at] is when it was fully spoken, or null if it failed. */
+    private fun finished(id: String?, at: Long?) {
+        val spoken = inEngine.remove(id) ?: return
+        val start = spoken.startedAt
+        if (at != null && start != null) time.learn(spoken.text, ((at - start) * spoken.speed).toLong())
         pump()
     }
 
-    private fun finished(id: String?) {
-        if (id != null && inEngine.remove(id)) pump()
+    /** How long the engine still needs for the sentences it already has. */
+    private fun aheadMs(): Long = inEngine.values.sumOf { s ->
+        (s.expectedMs - (s.startedAt?.let { clock() - it } ?: 0)).coerceAtLeast(0)
     }
 
     private fun pump() {
         while (inEngine.size < IN_ENGINE) {
+            val ahead = aheadMs()
             val next = queue.next() ?: break
             val id = "caption-${nextId++}"
             // Faster while sentences are waiting, so the voice doesn't fall behind the video.
-            tts.setSpeechRate(baseRate * queue.rateFactor(alsoQueued = inEngine.size))
+            val speed = (baseRate * maxOf(next.hurry, queue.speed(ahead))).coerceAtMost(MAX_RATE)
+            tts.setSpeechRate(speed)
             tts.setPitch(if (matchVoice) pitchFor(next.voice) else 1f)
-            if (tts.speak(next.text, TextToSpeech.QUEUE_ADD, Bundle(), id) == TextToSpeech.SUCCESS) inEngine += id
+            if (tts.speak(next.text, TextToSpeech.QUEUE_ADD, Bundle(), id) == TextToSpeech.SUCCESS) {
+                inEngine[id] = Spoken(next.text, speed, (time.of(next.text) / speed).toLong())
+            }
         }
-        onSpeaking(inEngine.isNotEmpty())
+        onSpeaking(isSpeaking)
     }
 
-    /** Stops talking and forgets queued sentences. */
-    fun stop() {
+    override fun stop() {
         queue.clear()
         inEngine.clear()
         tts.stop()
         onSpeaking(false)
     }
 
-    fun close() {
+    override fun close() {
         stop()
         tts.shutdown()
     }
@@ -218,6 +274,9 @@ class TtsVoice(
     companion object {
         /** Sentences handed to the engine at once: the one playing and the next one. */
         private const val IN_ENGINE = 2
+
+        /** Faster than this, speech is hard to follow. */
+        private const val MAX_RATE = 2.4f
 
         /**
          * Pitch for the phone's voice by who is speaking. Android doesn't say whether a voice is
@@ -315,14 +374,20 @@ object PhoneVoices {
 }
 
 /**
- * Plays the stream of translated speech from Gemini Live (16-bit mono PCM) as it arrives.
+ * Plays Gemini's translated speech (16-bit mono PCM) as it arrives.
  *
  * - Each phrase starts after a short buffer, so network hiccups don't make the voice stutter.
- * - When translated speech piles up behind the video, playback speeds up in small steps
- *   ([PlaybackPacing]); far behind, the oldest speech is skipped.
+ * - With [catchesUp], for Gemini Live's endless stream: when speech piles up behind the video,
+ *   playback speeds up in small steps ([PlaybackPacing]); far behind, it jumps from one pause to
+ *   a later one ([PauseSkipper]). Otherwise the owner chooses the speed with [setSpeed].
  * - Optionally boosts loudness so the translation stands out over the original audio.
  */
-class PcmPlayer(val sampleRate: Int, boost: Boolean, private val onSpeaking: (Boolean) -> Unit) {
+class PcmPlayer(
+    val sampleRate: Int,
+    boost: Boolean,
+    private val catchesUp: Boolean = true,
+    private val onSpeaking: (Boolean) -> Unit,
+) : AudioSink {
     private val track = AudioTrack.Builder()
         .setAudioAttributes(VoiceAudio.attributes)
         .setAudioFormat(
@@ -360,10 +425,13 @@ class PcmPlayer(val sampleRate: Int, boost: Boolean, private val onSpeaking: (Bo
     @Volatile private var flushRequested = false
     @Volatile private var framesWritten = 0L
     private var speaking = false
-    @Volatile private var speedStep = 0
+    private var speedStep = 0
+    private val skipper = PauseSkipper()
+    @Volatile private var wantedSpeed = 1f
 
     /** Current playback speed (1 = normal). */
-    val speed: Float get() = PlaybackPacing.SPEEDS[speedStep]
+    @Volatile var speed = 1f
+        private set
 
     private val writer = thread(name = "translation-voice") {
         track.play()
@@ -371,7 +439,12 @@ class PcmPlayer(val sampleRate: Int, boost: Boolean, private val onSpeaking: (Bo
             if (flushRequested) doFlush()
             val chunk = queue.poll(100, TimeUnit.MILLISECONDS)
             if (chunk != null) {
+                if (catchesUp && skipper.skip(backlogMs(), PIECE_MS.toLong(), isQuiet(chunk))) {
+                    queuedBytes.addAndGet(-chunk.size.toLong())
+                    continue
+                }
                 if (!speaking) waitForStartBuffer(chunk.size)
+                adjustSpeed()
                 queuedBytes.addAndGet(-chunk.size.toLong())
                 setSpeaking(true)
                 var offset = 0
@@ -381,22 +454,27 @@ class PcmPlayer(val sampleRate: Int, boost: Boolean, private val onSpeaking: (Bo
                     offset += n
                 }
                 framesWritten += offset / 2
-                pace()
             } else if (speaking && unplayedFrames() == 0L) {
                 setSpeaking(false)
             }
         }
+        setSpeaking(false)
     }
 
-    /** Any thread. */
-    fun enqueue(pcm: ByteArray) {
+    override fun enqueue(pcm: ByteArray) {
         if (pcm.isEmpty() || !running) return
-        queue.add(pcm)
         queuedBytes.addAndGet(pcm.size.toLong())
+        // In short pieces, so that pauses can be found and changes take effect quickly.
+        for (start in pcm.indices step bytesFor(PIECE_MS)) {
+            queue.add(pcm.copyOfRange(start, minOf(start + bytesFor(PIECE_MS), pcm.size)))
+        }
     }
 
-    /** Drops everything not yet heard (the model was interrupted, or voice was switched off). */
-    fun flush() {
+    override fun setSpeed(speed: Float) {
+        wantedSpeed = speed
+    }
+
+    override fun flush() {
         queue.clear()
         queuedBytes.set(0)
         flushRequested = true
@@ -417,8 +495,7 @@ class PcmPlayer(val sampleRate: Int, boost: Boolean, private val onSpeaking: (Bo
         track.release()
     }
 
-    /** Milliseconds of translated speech waiting to be heard (any thread). */
-    fun backlogMs(): Long = (queuedBytes.get().coerceAtLeast(0) / 2 + unplayedFrames()) * 1000 / sampleRate
+    override fun backlogMs(): Long = (queuedBytes.get().coerceAtLeast(0) / 2 + unplayedFrames()) * 1000 / sampleRate
 
     private fun unplayedFrames(): Long {
         val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
@@ -435,22 +512,25 @@ class PcmPlayer(val sampleRate: Int, boost: Boolean, private val onSpeaking: (Bo
         }
     }
 
-    private fun pace() {
-        if (backlogMs() > PlaybackPacing.SKIP_ABOVE_MS) {
-            // Hopelessly behind the video: skip the oldest speech.
-            while (queue.size > 1 && backlogMs() > PlaybackPacing.CATCH_UP_TO_MS) {
-                queuedBytes.addAndGet(-(queue.pollFirst()?.size ?: 0).toLong())
-            }
+    private fun adjustSpeed() {
+        if (catchesUp) {
+            speedStep = PlaybackPacing.step(backlogMs(), speedStep)
+            wantedSpeed = PlaybackPacing.SPEEDS[speedStep]
         }
-        val step = PlaybackPacing.step(backlogMs(), speedStep)
-        if (step != speedStep) {
-            try {
-                track.playbackParams = PlaybackParams().setSpeed(PlaybackPacing.SPEEDS[step]).setPitch(1f)
-                speedStep = step
-            } catch (e: Exception) {
-                Log.w(TAG, "Playback speed not supported", e)
-            }
+        val wanted = wantedSpeed
+        if (wanted == speed) return
+        try {
+            track.playbackParams = PlaybackParams().setSpeed(wanted).setPitch(1f)
+        } catch (e: Exception) {
+            Log.w(TAG, "Playback speed not supported", e)
         }
+        speed = wanted
+    }
+
+    private fun isQuiet(pcm: ByteArray): Boolean {
+        val samples = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val piece = ShortArray(samples.remaining()).also { samples.get(it) }
+        return CaptionService.loudness(piece, piece.size) < QUIET_LEVEL
     }
 
     private fun doFlush() {
@@ -473,6 +553,10 @@ class PcmPlayer(val sampleRate: Int, boost: Boolean, private val onSpeaking: (Bo
     private companion object {
         const val TAG = "PcmPlayer"
         const val DEVICE_BUFFER_MS = 200
+        const val PIECE_MS = 40
+
+        /** Of 32,768: synthetic voices are almost silent in pauses. */
+        const val QUIET_LEVEL = 200.0
         const val START_BUFFER_MS = 240
         const val START_WAIT_MS = 300L
         const val BOOST_MILLIBELS = 600 // +6 dB

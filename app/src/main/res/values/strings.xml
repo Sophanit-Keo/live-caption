@@ -32,7 +32,16 @@
     <string name="voice_section">Spoken translation</string>
     <string name="voice_enabled">Speak the translation in my headphones</string>
     <string name="voice_hint_live">You hear Gemini\'s translated voice almost in real time. Tap the speaker button on the captions to mute it.</string>
-    <string name="voice_hint_tts">Your phone\'s text-to-speech voice reads each translated sentence. For a natural real-time voice, choose Gemini Live.</string>
+    <string name="voice_hint_tts">Your phone\'s text-to-speech voice reads each translated sentence. When it falls behind, it speaks faster, and skips the oldest sentences if that isn\'t enough.</string>
+    <string name="natural_voice">Natural voice from Gemini</string>
+    <string name="natural_voice_hint">Sounds more like a person than the phone\'s voice, which steps in when Gemini can\'t speak. It uses your Gemini key: free keys have a limit, and paid keys are charged for the speech.</string>
+    <string name="natural_voice_unavailable">Gemini\'s voice isn\'t available right now, so the phone\'s voice takes over. %1$s</string>
+    <string name="natural_voice_failed">Couldn\'t get Gemini\'s voice: %1$s</string>
+    <string name="voice_choice">Gemini\'s voice</string>
+    <string name="voice_choice_auto">Automatic</string>
+    <string name="voice_choice_woman">Woman</string>
+    <string name="voice_choice_man">Man</string>
+    <string name="voice_choice_hint">Automatic sounds like the person who is speaking.</string>
     <string name="voice_hint_no_target">Choose a language to translate into first.</string>
     <string name="voice_checking">Looking for a %1$s voice…</string>
     <string name="voice_ready">Voice ready (%1$s).</string>
@@ -45,9 +54,15 @@
     <string name="voice_speed">Voice speed</string>
     <string name="voice_duck">Lower other audio while the translation speaks</string>
     <string name="voice_allow_speaker">Use the phone speaker when no headphones are connected</string>
-    <string name="voice_boost">Louder Gemini Live voice</string>
+    <string name="voice_boost">Louder Gemini voice</string>
     <string name="topic">What are you watching? (optional)</string>
     <string name="topic_hint">For example: football match, cooking show, physics lecture. Helps Gemini get names and terms right.</string>
+    <string name="tone">Tone of the translation</string>
+    <string name="tone_natural">Natural</string>
+    <string name="tone_polite">Polite</string>
+    <string name="tone_casual">Casual</string>
+    <string name="terms">My words (optional)</string>
+    <string name="terms_hint">Names and terms, one per line. \"word = translation\" is always translated that way; a word on its own is never translated.</string>
 
     <string name="captions_section">Subtitles</string>
     <string name="captions_live_hint">Changes apply to running captions right away. While captions run, tap them for quick controls.</string>
@@ -131,7 +146,7 @@
     <string name="identify_speakers">Tell speakers apart (Speaker 1, 2, 3…)</string>
     <string name="identify_speakers_hint">Offline and Gemini engines. Downloads a 13 MB voice model once. With Gemini Live you get man / woman / child, without numbers.</string>
     <string name="match_voice">Match the speaker\'s voice</string>
-    <string name="match_voice_hint">The phone voice speaks lower for men and higher for women and children. Gemini Live imitates each speaker\'s voice by itself.</string>
+    <string name="match_voice_hint">The phone\'s voice speaks lower for men and higher for women and children. Gemini\'s voice does this by itself when it is set to Automatic.</string>
     <string name="speaker_number">Speaker %1$d</string>
     <string name="voice_man">Man</string>
     <string name="voice_woman">Woman</string>

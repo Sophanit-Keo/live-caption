@@ -43,7 +43,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import org.vosk.LibVosk
 import org.vosk.LogLevel
 import org.vosk.Model
@@ -54,13 +53,14 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.sqrt
 
 /**
  * Foreground service that captures audio (device playback or microphone) and shows
  * translated captions in a floating overlay, optionally speaking the translation.
  *
  * - Offline / Gemini engines: Vosk transcribes on the phone, the text is translated (ML Kit,
- *   NLLB or Gemini), and the phone's text-to-speech voice reads finished sentences.
+ *   NLLB or Gemini), and the phone's text-to-speech voice or Gemini's reads finished sentences.
  * - Gemini Live engine: the audio itself goes to Gemini Live Translate, which returns
  *   translated speech plus transcripts of both sides.
  */
@@ -93,8 +93,8 @@ class CaptionService : Service() {
     private val translated = SentenceBuffer(clock = clock)
 
     // Gemini Live engine.
-    private var http: OkHttpClient? = null
     private var live: LiveTranslator? = null
+    private var reconnecting = false
     private val liveOriginal = SentenceBuffer(clock = clock)
     private val liveTranslated = SentenceBuffer(clock = clock)
     private val captionTimer = CaptionScheduler(scope, clock)
@@ -102,10 +102,16 @@ class CaptionService : Service() {
     // Spoken translation.
     private var headphones: HeadphoneMonitor? = null
     private var focus: VoiceFocus? = null
+    /** The phone's own voice, and Gemini's (which uses the phone's when it can't speak). */
     private var tts: TtsVoice? = null
     private var ttsLookup: Job? = null
+    private var natural: NaturalVoice? = null
+
+    /** Plays Gemini's speech, from Gemini Live or for [natural]. */
     private var player: PcmPlayer? = null
     private var voiceOn = false
+    private var phoneSpeaking = false
+    private var playerSpeaking = false
     private var voiceSpeaking = false
 
     // Transcript of this session. The writer is only used on [transcriptIo].
@@ -244,7 +250,8 @@ class CaptionService : Service() {
                     engine == TranslationEngine.GEMINI -> GeminiTranslator(
                         prefs.geminiApiKey, language.label, t,
                         connectingMessage = getString(R.string.status_connecting_translation),
-                        topic = prefs.topic,
+                        style = prefs.translationStyle(),
+                        clock = clock,
                     )
                     t.tag == TargetLanguage.KHMER -> OfflineKhmerTranslator(this, language.translateTag)
                     else -> MlKitTranslator(this, language.translateTag, t.mlKit!!)
@@ -252,7 +259,7 @@ class CaptionService : Service() {
                 translator = textTranslator
                 textTranslator.prepare(::status)
                 pipeline = TranslationPipeline(scope, textTranslator, clock, pipelineListener)
-                if (voiceOn) ensureTts()
+                if (voiceOn) ensureVoice()
             }
             running()
             recognize(record, model, speakerModel)
@@ -286,6 +293,7 @@ class CaptionService : Service() {
         else Recognizer(model, SAMPLE_RATE.toFloat())
         val speakers = SpeakerTracker()
         val pitch = PitchTracker()
+        val cutter = SentenceCutter()
 
         /**
          * A finished result's text and who said it, from its voiceprint (if any) and the pitch
@@ -293,6 +301,7 @@ class CaptionService : Service() {
          * voiceprint isn't worth learning from.
          */
         fun finished(json: String): Pair<String, SpeakerInfo>? {
+            cutter.reset()
             val median = pitch.take()
             val text = parseVoskResult(json, "text")
             if (text.isEmpty()) return null
@@ -330,7 +339,12 @@ class CaptionService : Service() {
                     }
                 } else {
                     val partial = parseVoskResult(recognizer.partialResult, "partial")
-                    if (partial.isNotEmpty() && partial != lastPartial) {
+                    if (cutter.shouldEnd(partial, if (muteInput) 0.0 else loudness(buffer, n))) {
+                        lastPartial = ""
+                        finished(recognizer.finalResult)?.let { (text, speaker) ->
+                            withContext(Dispatchers.Main) { onFinal(text, speaker) }
+                        }
+                    } else if (partial.isNotEmpty() && partial != lastPartial) {
                         lastPartial = partial
                         // The voice type so far; the speaker number comes with the finished sentence.
                         val voice = VoiceType.fromPitch(pitch.median())
@@ -349,7 +363,7 @@ class CaptionService : Service() {
         val text = TextTidy.transcript(raw, sourceTag).capitalizeFirst()
         partialSpeaker = SpeakerInfo(null, voice).takeIf { voice != VoiceType.UNKNOWN }
         original.setPending(text, partialSpeaker)
-        pipeline?.submitPartial(text)
+        pipeline?.submitPartial(text, voice)
         render()
     }
 
@@ -365,7 +379,7 @@ class CaptionService : Service() {
             recordLine(sentence, null, start, end, speaker)
         } else {
             sentenceTimes.addLast(PendingSentence(start, end, speaker))
-            p.submitFinal(sentence)
+            p.submitFinal(sentence, speaker.voice)
         }
         render()
     }
@@ -394,7 +408,7 @@ class CaptionService : Service() {
             translated.commit(line.translation, sentence.speaker)
             render()
             recordLine(line.source, line.translation, sentence.start, sentence.end, sentence.speaker)
-            if (voiceAllowed() && !paused) tts?.speak(line.translation, sentence.speaker.voice)
+            if (voiceAllowed() && !paused) (natural ?: tts)?.speak(line.translation, sentence.speaker.voice)
         }
 
         override fun onUntranslated(text: String) {
@@ -427,16 +441,15 @@ class CaptionService : Service() {
         val t = target ?: throw IllegalStateException(getString(R.string.live_needs_target))
         val code = t.live ?: throw IllegalStateException(getString(R.string.engine_unsupported_language))
         status(getString(R.string.status_connecting_live))
-        val client = OkHttpClient.Builder()
-            .pingInterval(20, TimeUnit.SECONDS) // Notice dead connections quickly and reconnect.
-            .readTimeout(0, TimeUnit.MILLISECONDS) // Silence is normal on a live stream.
-            .build()
-            .also { http = it }
+        // Notice dead connections quickly and reconnect.
+        val client = Gemini.http.newBuilder().pingInterval(10, TimeUnit.SECONDS).build()
         val url = LiveTranslator.url(prefs.geminiApiKey)
-        val instruction = LiveTranslator.instructionFor(prefs.topic, t.englishName)
+        val instruction = LiveTranslator.instructionFor(prefs.translationStyle(), t.englishName)
         val translator = LiveTranslator(
             scope,
-            { listener -> LiveTranslateSession(client, url, code, listener, instruction) },
+            { listener, model ->
+                LiveTranslateSession(client, url, code, listener, instruction, model, prefs.voiceChoice.livePreset)
+            },
             liveEvents,
         )
         live = translator
@@ -468,11 +481,15 @@ class CaptionService : Service() {
     private val liveEvents = object : LiveTranslator.Events {
         override fun onConnected() {
             connecting = false
-            if (CaptionState.status.value != CaptionStatus.Running) running() else updateIndicator()
+            if (CaptionState.status.value != CaptionStatus.Running) running()
+            else if (reconnecting) showListening()
+            reconnecting = false
+            updateIndicator()
         }
 
         override fun onReconnecting() {
             connecting = true
+            reconnecting = true
             updateIndicator()
             overlay?.setStatus(getString(R.string.status_reconnecting_live))
         }
@@ -511,7 +528,7 @@ class CaptionService : Service() {
             val current = player
             val p = if (current != null && current.sampleRate == sampleRate) current else {
                 current?.release()
-                PcmPlayer(sampleRate, prefs.voiceBoost, ::onSpeakingChanged).also { player = it }
+                PcmPlayer(sampleRate, prefs.voiceBoost, onSpeaking = ::onPlayerSpeaking).also { player = it }
             }
             p.enqueue(pcm)
         }
@@ -566,12 +583,11 @@ class CaptionService : Service() {
         paused = !paused
         if (paused) {
             stopSpeaking()
-            live?.endAudioStream()
+            live?.pause()
             flushLiveSegment()
-            overlay?.setStatus(getString(R.string.overlay_paused))
-        } else {
-            overlay?.setStatus(getString(R.string.listening))
         }
+        showListening()
+        if (!paused) live?.resume()
         overlay?.setPaused(paused)
         updateIndicator()
         updateNotification()
@@ -585,7 +601,19 @@ class CaptionService : Service() {
                 overlay?.applyAppearance()
                 render()
             }
-            "voiceRate" -> tts?.baseRate = prefs.voiceRate
+            "voiceRate" -> {
+                tts?.baseRate = prefs.voiceRate
+                natural?.baseSpeed = prefs.voiceRate
+            }
+            "voiceChoice" -> {
+                natural?.choice = prefs.voiceChoice
+                live?.renew()
+            }
+            "naturalVoice" -> if (engine == TranslationEngine.GEMINI) {
+                stopSpeaking()
+                closeNaturalVoice()
+                if (voiceOn && pipeline != null) ensureVoice()
+            }
             "matchVoice" -> tts?.matchVoice = prefs.matchVoice
             "duckOthers" -> focus?.duckOthers = prefs.duckOthers
             "voiceBoost" -> player?.setBoost(prefs.voiceBoost)
@@ -645,7 +673,7 @@ class CaptionService : Service() {
         if (!voiceOn) {
             stopSpeaking()
         } else {
-            if (engine != TranslationEngine.LIVE && pipeline != null) ensureTts()
+            if (engine != TranslationEngine.LIVE && pipeline != null) ensureVoice()
             if (!headphonesConnected && !prefs.allowSpeaker) toast(getString(R.string.voice_connect_headphones))
         }
         updateVoiceButton()
@@ -662,26 +690,65 @@ class CaptionService : Service() {
         )
     }
 
-    /** Finds a text-to-speech voice for the target language (Offline / Gemini engines). */
+    /** Gets the voice ready that reads finished sentences (Offline / Gemini engines). */
+    private fun ensureVoice() {
+        if (engine == TranslationEngine.GEMINI && prefs.naturalVoice && natural == null) {
+            val output = PcmPlayer(GeminiSpeech.SAMPLE_RATE, prefs.voiceBoost, catchesUp = false, ::onPlayerSpeaking)
+            player = output
+            natural = NaturalVoice(scope, GeminiSpeech(prefs.geminiApiKey), output, clock, { tts }, ::onNaturalVoiceUnavailable).also {
+                it.choice = prefs.voiceChoice
+                it.baseSpeed = prefs.voiceRate
+            }
+        }
+        ensureTts()
+    }
+
+    private fun onNaturalVoiceUnavailable(e: Exception) {
+        Log.w(TAG, "Gemini's voice is unavailable", e)
+        toast(getString(R.string.natural_voice_unavailable, e.message ?: e.javaClass.simpleName))
+    }
+
+    private fun closeNaturalVoice() {
+        val voice = natural ?: return
+        voice.close()
+        natural = null
+        player?.release()
+        player = null
+    }
+
+    /** Finds a text-to-speech voice for the target language. */
     private fun ensureTts() {
         val t = target ?: return
         if (tts != null || ttsLookup?.isActive == true) return
         ttsLookup = scope.launch {
             when (val result = PhoneVoices.find(this@CaptionService, t.voiceLocale)) {
-                is VoiceLookup.Ready -> tts = TtsVoice(result.tts, prefs.voiceRate, ::onSpeakingChanged)
+                is VoiceLookup.Ready -> tts = TtsVoice(result.tts, prefs.voiceRate, clock, ::onPhoneSpeaking)
                     .also { it.matchVoice = prefs.matchVoice }
-                is VoiceLookup.NeedsDownload -> toast(getString(R.string.voice_needs_download, t.displayName()))
-                VoiceLookup.Unsupported -> toast(getString(R.string.voice_unsupported, t.displayName()))
+                is VoiceLookup.NeedsDownload ->
+                    if (natural == null) toast(getString(R.string.voice_needs_download, t.displayName()))
+                VoiceLookup.Unsupported ->
+                    if (natural == null) toast(getString(R.string.voice_unsupported, t.displayName()))
             }
         }
     }
 
     private fun stopSpeaking() {
-        tts?.stop()
+        (natural ?: tts)?.stop()
         player?.flush()
     }
 
-    private fun onSpeakingChanged(speaking: Boolean) {
+    private fun onPhoneSpeaking(speaking: Boolean) {
+        phoneSpeaking = speaking
+        updateSpeaking()
+    }
+
+    private fun onPlayerSpeaking(speaking: Boolean) {
+        playerSpeaking = speaking
+        updateSpeaking()
+    }
+
+    private fun updateSpeaking() {
+        val speaking = phoneSpeaking || playerSpeaking
         if (voiceSpeaking == speaking) return
         voiceSpeaking = speaking
         focus?.setSpeaking(speaking)
@@ -807,9 +874,13 @@ class CaptionService : Service() {
     private fun running() {
         connecting = false
         CaptionState.status.value = CaptionStatus.Running
-        overlay?.setStatus(getString(if (paused) R.string.overlay_paused else R.string.listening))
+        showListening()
         updateVoiceButton()
         updateIndicator()
+    }
+
+    private fun showListening() {
+        overlay?.setStatus(getString(if (paused) R.string.overlay_paused else R.string.listening))
     }
 
     @SuppressLint("MissingPermission") // RECORD_AUDIO is granted before the service is started.
@@ -873,14 +944,11 @@ class CaptionService : Service() {
         pipeline?.close()
         overlay?.hide()
         translator?.close()
+        natural?.close()
         tts?.close()
         player?.release()
         focus?.abandon()
         headphones?.stop()
-        http?.let {
-            it.dispatcher.executorService.shutdown()
-            it.connectionPool.evictAll()
-        }
         projection?.let {
             it.unregisterCallback(projectionCallback)
             it.stop()
@@ -942,6 +1010,13 @@ class CaptionService : Service() {
 
         /** Translated text appears at most this much later than it arrives (to match the voice). */
         private const val MAX_CAPTION_DELAY_MS = 4_000L
+
+        /** Root mean square of [n] samples: how loud they are, on a linear scale. */
+        fun loudness(samples: ShortArray, n: Int): Double {
+            var sum = 0.0
+            for (i in 0 until n) sum += samples[i].toDouble() * samples[i]
+            return if (n == 0) 0.0 else sqrt(sum / n)
+        }
 
         /** The voiceprint ("spk") and how many frames it covers ("spk_frames") in a Vosk result. */
         fun parseVoiceprint(json: String): Pair<FloatArray?, Int> =

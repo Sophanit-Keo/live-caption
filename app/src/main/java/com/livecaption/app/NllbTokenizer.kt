@@ -72,6 +72,12 @@ class NllbTokenizer(
         return ids.toIntArray().also { if (cache.size < 20_000) cache[word] = it }
     }
 
+    /** Whether [id] is (a piece of) a word in Latin letters, such as a name. */
+    fun isLatin(id: Int): Boolean {
+        val letters = pieces.getOrNull(id)?.filter { it.isLetter() } ?: return false
+        return letters.isNotEmpty() && letters.all { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.LATIN }
+    }
+
     fun decode(ids: List<Int>): String {
         val sb = StringBuilder()
         for (id in ids) {
@@ -83,7 +89,9 @@ class NllbTokenizer(
 
     companion object {
         private const val WORD_START = "▁"
-        private val WHITESPACE = Regex("\\s+")
+
+        /** Includes the invisible characters that the original tokenizer reads as spaces; Persian has them inside words. */
+        private val WHITESPACE = Regex("[\\s\\u1680\\u200B-\\u200F\\u2028\\u2029\\uFEFF]+")
 
         /** Stream-parses `tokenizer.json` (17 MB) without building a full JSON tree. */
         fun load(file: File): NllbTokenizer {

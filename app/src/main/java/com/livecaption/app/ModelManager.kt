@@ -5,11 +5,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 import kotlin.coroutines.coroutineContext
 
@@ -76,47 +77,98 @@ object ModelManager {
 
     /**
      * Downloads [url] to [dest], resuming a previous partial download. Does nothing if
-     * [dest] already exists. [onProgress] receives the number of bytes on disk so far.
+     * [dest] already exists. With [ranges] (ascending, both ends included) only those bytes are
+     * fetched; they land at their own place in the file, and the gaps between them take no
+     * storage. The fetched bytes must have the checksum [sha256], if given. [onProgress]
+     * receives the number of wanted bytes on disk so far.
      */
-    suspend fun downloadFile(url: String, dest: File, onProgress: (Long) -> Unit) = withContext(Dispatchers.IO) {
+    suspend fun downloadFile(
+        url: String,
+        dest: File,
+        ranges: List<LongRange> = WHOLE_FILE,
+        sha256: String? = null,
+        onProgress: (Long) -> Unit,
+    ) = withContext(Dispatchers.IO) {
         if (dest.isFile) return@withContext
         val part = File(dest.parentFile, dest.name + ".part")
-        var done = if (part.isFile) part.length() else 0L
+        RandomAccessFile(part, "rw").use { out ->
+            var before = 0L
+            for (range in ranges) {
+                // Bytes arrive in order, so the file's length tells how far an earlier attempt got.
+                val from = maxOf(range.first, out.length())
+                if (from <= range.last) {
+                    fetch(url, from, range.last, out) { position -> onProgress(before + position - range.first) }
+                }
+                before += range.last - range.first + 1
+            }
+        }
+        if (sha256 != null && sha256(part, ranges) != sha256) {
+            part.delete()
+            throw IOException("${dest.name} arrived damaged, please try again")
+        }
+        if (!part.renameTo(dest)) throw IOException("Could not save ${dest.name}")
+    }
+
+    private val WHOLE_FILE = listOf(0L..Long.MAX_VALUE)
+
+    /** Writes bytes [from]..[last] of [url] to the same place in [out]; a [last] beyond the end means "to the end". */
+    private suspend fun fetch(url: String, from: Long, last: Long, out: RandomAccessFile, onPosition: (Long) -> Unit) {
+        val toEnd = last == Long.MAX_VALUE
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = 20_000
         conn.readTimeout = 30_000
-        if (done > 0) conn.setRequestProperty("Range", "bytes=$done-")
+        if (from > 0 || !toEnd) conn.setRequestProperty("Range", "bytes=$from-${if (toEnd) "" else last}")
         try {
-            when (conn.responseCode) {
-                HttpURLConnection.HTTP_PARTIAL -> Unit
-                HttpURLConnection.HTTP_OK -> done = 0 // Server ignored the range: start over.
+            var position = when (conn.responseCode) {
+                HttpURLConnection.HTTP_PARTIAL -> from
+                HttpURLConnection.HTTP_OK -> 0 // The server ignored the range and sends everything: start over.
                 416 -> { // Our partial file is not a valid prefix: discard it and fail this attempt.
-                    part.delete()
+                    out.setLength(0)
                     throw IOException("Download could not be resumed, please try again")
                 }
                 else -> throw IOException("Download failed (HTTP ${conn.responseCode})")
             }
+            if (position < out.length()) out.setLength(position)
+            out.seek(position)
             conn.inputStream.use { input ->
-                FileOutputStream(part, done > 0).use { output ->
-                    val buf = ByteArray(64 * 1024)
-                    var reported = 0L
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        output.write(buf, 0, n)
-                        done += n
-                        if (done - reported >= 512 * 1024) {
-                            reported = done
-                            onProgress(done)
-                        }
+                val buf = ByteArray(64 * 1024)
+                var reported = position
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    position += n
+                    if (position - reported >= 512 * 1024) {
+                        reported = position
+                        onPosition(position)
                     }
                 }
             }
+            if (!toEnd && position <= last) throw IOException("The download was cut off, please try again")
         } finally {
             conn.disconnect()
         }
-        if (!part.renameTo(dest)) throw IOException("Could not save ${dest.name}")
+    }
+
+    /** SHA-256 of the bytes in [ranges] of [file], in hexadecimal. */
+    private suspend fun sha256(file: File, ranges: List<LongRange>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        RandomAccessFile(file, "r").use { input ->
+            val buf = ByteArray(256 * 1024)
+            for (range in ranges) {
+                input.seek(range.first)
+                var left = minOf(range.last, input.length() - 1) - range.first + 1
+                while (left > 0) {
+                    coroutineContext.ensureActive()
+                    val n = input.read(buf, 0, minOf(left, buf.size.toLong()).toInt())
+                    if (n < 0) break
+                    digest.update(buf, 0, n)
+                    left -= n
+                }
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     fun unzip(input: InputStream, destDir: File) {

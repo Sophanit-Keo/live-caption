@@ -230,8 +230,14 @@ class TranscriptTest {
         val failing = object : TextTranslator {
             var fail = true
             override val partialIntervalMs: Long? = null
+            override val mergesSentences = true
             override suspend fun prepare(onStatus: (String) -> Unit) = Unit
-            override suspend fun translate(text: String, context: List<TranslatedLine>): String {
+            override suspend fun translate(
+                text: String,
+                context: List<TranslatedLine>,
+                voice: VoiceType,
+                draft: Boolean,
+            ): String {
                 if (fail) {
                     fail = false
                     throw IllegalStateException("boom")

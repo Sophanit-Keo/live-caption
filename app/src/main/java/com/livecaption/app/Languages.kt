@@ -54,7 +54,7 @@ data class TargetLanguage(val tag: String, val mlKit: String?, val live: String?
     companion object {
         const val KHMER = "km"
 
-        /** Every language Gemini 3.5 Live Translate can speak (from its documentation). */
+        /** Every language Gemini Live Translate can speak (from its documentation). */
         val LIVE_CODES = setOf(
             "af", "ak", "sq", "am", "ar", "hy", "az", "eu", "be", "bn", "bg", "my", "ca", "zh-Hans", "zh-Hant",
             "hr", "cs", "da", "nl", "en", "et", "fil", "fi", "fr", "gl", "ka", "de", "el", "gu", "ha", "he", "hi",

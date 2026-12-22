@@ -105,7 +105,7 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("syncCaptions", true)
         set(v) = sp.edit { putBoolean("syncCaptions", v) }
 
-    /** Make Gemini Live's voice louder so it stands out over the original audio. */
+    /** Make Gemini's voices louder so they stand out over the original audio. */
     var voiceBoost: Boolean
         get() = sp.getBoolean("voiceBoost", true)
         set(v) = sp.edit { putBoolean("voiceBoost", v) }
@@ -114,6 +114,18 @@ class Prefs(context: Context) {
     var topic: String
         get() = sp.getString("topic", "") ?: ""
         set(v) = sp.edit { putString("topic", v) }
+
+    /** How polite the translation sounds (Gemini engines). */
+    var tone: Tone
+        get() = Tone.fromName(sp.getString("tone", null))
+        set(v) = sp.edit { putString("tone", v.name) }
+
+    /** The user's own names and terms, one per line; see [TranslationStyle.parseTerms] (Gemini engines). */
+    var terms: String
+        get() = sp.getString("terms", "") ?: ""
+        set(v) = sp.edit { putString("terms", v) }
+
+    fun translationStyle() = TranslationStyle(topic.trim(), tone, TranslationStyle.parseTerms(terms))
 
     /** Keep a transcript of each captions session on the phone (for reading, summaries, export). */
     var saveTranscripts: Boolean
@@ -125,12 +137,22 @@ class Prefs(context: Context) {
         get() = sp.getString("summaryLanguage", "") ?: ""
         set(v) = sp.edit { putString("summaryLanguage", v) }
 
-    /** Speak translations aloud (Gemini Live's voice, or the phone's text-to-speech). */
+    /** Speak translations aloud (with Gemini's voices, or the phone's text-to-speech). */
     var voiceEnabled: Boolean
         get() = sp.getBoolean("voiceEnabled", true)
         set(v) = sp.edit { putBoolean("voiceEnabled", v) }
 
-    /** Speech rate for the phone's text-to-speech voice (1 = normal). */
+    /** Speak with a natural voice from Gemini instead of the phone's (Gemini engine). */
+    var naturalVoice: Boolean
+        get() = sp.getBoolean("naturalVoice", false)
+        set(v) = sp.edit { putBoolean("naturalVoice", v) }
+
+    /** Who Gemini's voices sound like (Gemini Live and [naturalVoice]). */
+    var voiceChoice: VoiceChoice
+        get() = VoiceChoice.fromName(sp.getString("voiceChoice", null))
+        set(v) = sp.edit { putString("voiceChoice", v.name) }
+
+    /** Speech rate when a finished sentence is read aloud (1 = normal). */
     var voiceRate: Float
         get() = sp.getFloat("voiceRate", 1f)
         set(v) = sp.edit { putFloat("voiceRate", v) }

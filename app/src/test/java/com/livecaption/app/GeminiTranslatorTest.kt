@@ -1,8 +1,13 @@
 package com.livecaption.app
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -27,8 +32,10 @@ class GeminiTranslatorTest {
     @After
     fun tearDown() = server.shutdown()
 
-    private fun translator(target: TargetLanguage = khmer) =
-        GeminiTranslator("my-key", "English (US)", target, baseUrl = server.url("/").toString().trimEnd('/'))
+    private var now = 0L
+
+    private fun translator(target: TargetLanguage = khmer, style: TranslationStyle = TranslationStyle()) =
+        GeminiTranslator("my-key", "English (US)", target, server.url("/").toString().trimEnd('/'), style = style) { now }
 
     private fun reply(text: String) = MockResponse().setBody(
         """{"candidates":[{"content":{"role":"model","parts":[{"text":"$text\n"}]}}]}""",
@@ -107,6 +114,96 @@ class GeminiTranslatorTest {
         )
         val e = assertThrows(RateLimitedException::class.java) { runBlocking { translator().translate("hi") } }
         assertEquals(17_500L, e.retryAfterMs)
+    }
+
+    private fun prepared(): GeminiTranslator {
+        server.enqueue(reply("សួស្តី"))
+        return translator().also { runBlocking { it.prepare {} } }.also { takeJson() }
+    }
+
+    @Test
+    fun theSecondModelStepsInWhileTheFirstIsOutOfQuota() = runBlocking {
+        val t = prepared()
+        server.enqueue(error(429, "Quota exceeded").setHeader("Retry-After", "20"))
+        server.enqueue(reply("ពីរ"))
+        assertEquals("ពីរ", t.translate("two"))
+        assertTrue(takeJson().first.contains("gemini-3.5-flash-lite"))
+        assertTrue(takeJson().first.contains("gemini-flash-latest"))
+
+        now = 10_000 // The first model still rests: it isn't asked in vain.
+        server.enqueue(reply("បី"))
+        assertEquals("បី", t.translate("three"))
+        assertTrue(takeJson().first.contains("gemini-flash-latest"))
+
+        now = 20_001
+        server.enqueue(reply("បួន"))
+        assertEquals("បួន", t.translate("four"))
+        assertTrue(takeJson().first.contains("gemini-3.5-flash-lite"))
+    }
+
+    @Test
+    fun theSecondModelStepsInWhenTheFirstIsOverloaded() = runBlocking {
+        val t = prepared()
+        server.enqueue(error(503, "The model is overloaded."))
+        server.enqueue(reply("ពីរ"))
+        assertEquals("ពីរ", t.translate("two"))
+    }
+
+    @Test
+    fun whenBothAreOutOfQuotaTheShorterWaitCounts() {
+        val t = prepared()
+        server.enqueue(error(429, "Quota").setHeader("Retry-After", "40"))
+        server.enqueue(error(429, "Quota").setHeader("Retry-After", "15"))
+        val e = assertThrows(RateLimitedException::class.java) { runBlocking { t.translate("two") } }
+        assertEquals(15_000L, e.retryAfterMs)
+    }
+
+    @Test
+    fun draftsDoNotUseTheSecondModel() {
+        val t = prepared()
+        server.enqueue(error(429, "Quota").setHeader("Retry-After", "40"))
+        assertThrows(RateLimitedException::class.java) { runBlocking { t.translate("two", draft = true) } }
+        takeJson()
+        now = 5_000
+        val e = assertThrows(RateLimitedException::class.java) { runBlocking { t.translate("two more", draft = true) } }
+        assertEquals(35_000L, e.retryAfterMs)
+        assertEquals(2, server.requestCount) // The second draft wasn't even sent.
+    }
+
+    @Test
+    fun captionsShareOneConnection() = runBlocking {
+        val t = prepared()
+        repeat(3) {
+            server.enqueue(reply("ok"))
+            t.translate("sentence $it")
+        }
+        assertEquals(listOf(1, 2, 3), List(3) { server.takeRequest().sequenceNumber })
+    }
+
+    @Test
+    fun cancellingStopsTheRequest() = runBlocking {
+        val t = prepared()
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        val job = launch(Dispatchers.Default) { t.translate("never mind") }
+        assertTrue(server.takeRequest(5, TimeUnit.SECONDS) != null)
+        withTimeout(2_000) { job.cancelAndJoin() }
+    }
+
+    @Test
+    fun theUsersWishesReachTheModel() {
+        val style = TranslationStyle(
+            topic = "a cooking show", tone = Tone.POLITE,
+            terms = TranslationStyle.parseTerms("Phnom Penh = ភ្នំពេញ\n\n  Kubernetes \nphnom penh = other\nfish sauce=> ទឹកត្រី"),
+        )
+        val body = JSONObject(translator(style = style).buildRequest(GeminiTranslator.MODELS[0], "yes", emptyList(), VoiceType.WOMAN))
+        val instruction = body.getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text")
+        assertTrue(instruction, instruction.contains("The speech comes from: a cooking show."))
+        assertTrue(instruction, instruction.contains("polite, formal language"))
+        assertTrue(instruction, instruction.contains("Always translate \"Phnom Penh\" as \"ភ្នំពេញ\", \"fish sauce\" as \"ទឹកត្រី\"."))
+        assertTrue(instruction, instruction.contains("Keep these untranslated and spelled like this: \"Kubernetes\"."))
+        val user = body.getJSONArray("contents").getJSONObject(0).getJSONArray("parts").getJSONObject(0).getString("text")
+        assertEquals("The speaker sounds like a woman.\nTranslate this caption:\nyes", user)
+        assertEquals("", TranslationStyle().rules())
     }
 
     @Test

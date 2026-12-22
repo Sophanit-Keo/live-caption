@@ -10,6 +10,9 @@ sealed interface CaptionStatus {
     data class Error(val message: String) : CaptionStatus
 }
 
+/** Captions are running or about to. */
+val CaptionStatus.isActive get() = this is CaptionStatus.Preparing || this is CaptionStatus.Running
+
 object CaptionState {
     val status = MutableStateFlow<CaptionStatus>(CaptionStatus.Idle)
 

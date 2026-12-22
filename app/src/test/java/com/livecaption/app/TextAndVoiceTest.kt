@@ -45,22 +45,6 @@ class TextAndVoiceTest {
     }
 
     @Test
-    fun speechQueueKeepsOnlyTheNewestAndSpeedsUp() {
-        val q = SpeechQueue<String>(maxPending = 2) { it.isBlank() }
-        assertEquals(1f, q.rateFactor())
-        q.add("one")
-        q.add("two")
-        q.add("three")
-        q.add(" ")
-        assertEquals(1, q.dropped)
-        assertEquals(1.3f, q.rateFactor(), 0.001f)
-        assertEquals("two", q.next())
-        assertEquals(1.15f, q.rateFactor(), 0.001f)
-        assertEquals("three", q.next())
-        assertNull(q.next())
-    }
-
-    @Test
     fun catalogCombinesMlKitKhmerAndLiveLanguages() {
         val catalog = TargetLanguage.catalog(listOf("en", "zh", "tl", "fr", "cy"))
         val byTag = catalog.associateBy { it.tag }

@@ -3,18 +3,20 @@ package com.livecaption.app
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
-import ai.onnxruntime.TensorInfo
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
-import kotlin.math.exp
-import kotlin.math.ln
+import java.util.concurrent.CancellationException
 
 /**
- * Offline translation with Meta's NLLB-200 (distilled 600M, 8-bit quantized)
- * running on ONNX Runtime. Not thread-safe: call [translate] from one thread at a time.
+ * Offline translation into Khmer with Meta's NLLB-200 (distilled 600M, 8-bit quantized) running
+ * on ONNX Runtime. Not thread-safe: call [translate] from one thread at a time.
+ *
+ * The two [graphs] are small files that come with the app and describe the model; its weights are
+ * read from the published model files in [modelDir] (see `tools/nllb_graphs.py`, which makes them).
+ * They give the same words as the published graphs but skip a step that converted the whole
+ * vocabulary table to 32-bit for every word: about 0.5 s instead of 9 s per sentence, and 0.6 GB
+ * of memory instead of 3.9 GB (100 FLORES-200 sentences, 4-core x86).
  *
  * [beams] > 1 decodes with beam search: it keeps that many candidate translations and
  * returns the most likely complete one, which is more accurate than always taking the
@@ -22,301 +24,191 @@ import kotlin.math.ln
  */
 class NllbTranslator(
     modelDir: File,
+    graphs: Graphs,
     sourceLanguage: String,
-    targetLanguage: String,
+    targetLanguage: String = LANGUAGE_CODES.getValue("km"),
     threads: Int = 4,
-    private val beams: Int = 1,
+    private val beams: Int = BEAMS,
 ) : AutoCloseable {
+
+    /** Contents of `encoder.onnx` and `decoder.onnx` from the app's assets. */
+    class Graphs(val encoder: ByteArray, val decoder: ByteArray)
 
     private val env = OrtEnvironment.getEnvironment()
     private val tokenizer = NllbTokenizer.load(File(modelDir, TOKENIZER_FILE))
     private val encoder: OrtSession
     private val decoder: OrtSession
-    private val sourceId = tokenizer.languageId(sourceLanguage)
-    private val targetId = tokenizer.languageId(targetLanguage)
+    private val sourceId = tokenizer.languageId(sourceLanguage).toLong()
+    private val targetId = tokenizer.languageId(targetLanguage).toLong()
 
-    /** Decoder cache inputs, e.g. `past_key_values.0.decoder.key`. */
+    /** The decoder's memory of the words so far, e.g. `past.0.key`. */
     private val pastNames: List<String>
 
     init {
-        OrtSession.SessionOptions().use { options ->
-            options.setIntraOpNumThreads(threads)
-            encoder = env.createSession(File(modelDir, ENCODER_FILE).path, options)
-            decoder = env.createSession(File(modelDir, DECODER_FILE).path, options)
+        fun open(graph: ByteArray, configure: OrtSession.SessionOptions.() -> Unit = {}): OrtSession =
+            OrtSession.SessionOptions().use { options ->
+                options.setIntraOpNumThreads(threads)
+                options.addConfigEntry("session.model_external_initializers_file_folder_path", modelDir.path)
+                options.configure()
+                env.createSession(graph, options)
+            }
+        // The encoder runs once per sentence, so its weights are used as they are in the file. A copy
+        // arranged for speed, as the decoder has, would save 0.03 s per sentence and cost 170 MB.
+        encoder = open(graphs.encoder) { addConfigEntry("session.disable_prepacking", "1") }
+        decoder = try {
+            open(graphs.decoder)
+        } catch (e: Exception) {
+            encoder.close()
+            throw e
         }
-        pastNames = decoder.inputNames.filter { it.startsWith(PAST_PREFIX) }
+        pastNames = decoder.inputNames.filter { it.startsWith(PAST) }
     }
 
-    fun translate(text: String): String {
+    /**
+     * Translates [text]. [cancelled] is asked before every word; when it says yes, the work
+     * stops with a [CancellationException].
+     */
+    fun translate(text: String, beams: Int = this.beams, cancelled: () -> Boolean = { false }): String {
         val words = tokenizer.encode(text)
         if (words.isEmpty()) return ""
-        val input = longArrayOf(sourceId.toLong()) +
-            words.take(MAX_INPUT_TOKENS).map { it.toLong() } + tokenizer.eos.toLong()
+        val input = longArrayOf(sourceId) + words.take(MAX_INPUT_TOKENS).map { it.toLong() } + tokenizer.eos.toLong()
         val maxNewTokens = minOf(MAX_OUTPUT_TOKENS, words.size * 3 + 10)
-        val output = if (beams > 1) beamSearch(input, maxNewTokens, beams) else greedy(input, maxNewTokens)
-        return tokenizer.decode(output)
+        val tokens = longTensor(input, 1).use { ids ->
+            encoder.run(mapOf("input_ids" to ids)).use { source ->
+                longTensor(allowedTokens(text, words), null).use { extra ->
+                    val sentence = source.associate { (name, value) -> name to value as OnnxTensor }
+                    search(sentence + ("extra_ids" to extra), maxNewTokens, beams, cancelled)
+                }
+            }
+        }
+        return tokenizer.decode(tokens)
     }
 
-    private fun greedy(input: LongArray, maxNewTokens: Int): List<Int> {
-        val inputIds = longTensor(input)
-        val mask = longTensor(LongArray(input.size) { 1 })
-        val encoded = encoder.run(mapOf("input_ids" to inputIds, "attention_mask" to mask))
-        // The first decoder step computes the encoder attention cache, which every later step reuses.
-        var first: OrtSession.Result? = null
-        var previous: OrtSession.Result? = null
-        val emptyPast = pastNames.associateWith { emptyPast(it) }
-        val output = ArrayList<Int>()
-        try {
-            val hidden = encoded.get(0) as OnnxTensor
-            var next = longArrayOf(tokenizer.eos.toLong(), targetId.toLong())
-            while (output.size < maxNewTokens) {
-                val feeds = HashMap<String, OnnxTensor>()
-                val step = longTensor(next)
-                val useCache = OnnxTensor.createTensor(env, booleanArrayOf(first != null))
-                feeds["input_ids"] = step
-                feeds["encoder_attention_mask"] = mask
-                feeds["encoder_hidden_states"] = hidden
-                feeds["use_cache_branch"] = useCache
-                for (name in pastNames) {
-                    val present = name.replace(PAST_PREFIX, PRESENT_PREFIX)
-                    feeds[name] = when {
-                        first == null -> emptyPast.getValue(name)
-                        ".encoder." in name -> first.get(present).get() as OnnxTensor
-                        else -> previous!!.get(present).get() as OnnxTensor
-                    }
-                }
-                val result = try {
-                    decoder.run(feeds)
-                } finally {
-                    step.close()
-                    useCache.close()
-                }
-                if (previous != null && previous !== first) previous.close()
-                previous = result
-                if (first == null) first = result
-
-                val token = argmaxLast(result.get("logits").get() as OnnxTensor)
-                if (token == tokenizer.eos) break
-                output.add(token)
-                val cut = loopCut(output)
-                if (cut != null) {
-                    while (output.size > cut) output.removeAt(output.size - 1)
-                    break
-                }
-                next = longArrayOf(token.toLong())
-            }
-        } finally {
-            if (previous != null && previous !== first) previous.close()
-            first?.close()
-            emptyPast.values.forEach { it.close() }
-            encoded.close()
-            inputIds.close()
-            mask.close()
+    /**
+     * The decoder chooses among Khmer, digits, punctuation and short Latin pieces. To these the
+     * sentence adds its own words, so that names can be copied: as heard, and with capitals,
+     * because speech recognition writes everything in lower case.
+     */
+    private fun allowedTokens(text: String, words: IntArray): LongArray {
+        val allowed = sortedSetOf(tokenizer.eos)
+        words.filterTo(allowed, tokenizer::isLatin)
+        for (word in text.split(' ')) {
+            if (word.none { it.isLetter() }) continue
+            tokenizer.encode(word.replaceFirstChar { it.uppercase() }).filterTo(allowed, tokenizer::isLatin)
+            tokenizer.encode(word.uppercase()).filterTo(allowed, tokenizer::isLatin)
         }
-        return output
+        return LongArray(allowed.size).also { ids -> allowed.forEachIndexed { i, id -> ids[i] = id.toLong() } }
     }
 
     /** One candidate translation: its tokens so far, their total log-probability, and the row it grew from. */
-    private class Hypothesis(val tokens: List<Int>, val score: Double, val parent: Int)
+    private class Hypothesis(val tokens: List<Int>, val score: Double, val row: Int)
 
     /**
      * Beam search over [width] candidates, run as one batch so that each step reads the
      * model's weights once for all of them. Finished candidates are compared by their
      * average log-probability per token, so short endings are not unfairly favoured.
      */
-    private fun beamSearch(input: LongArray, maxNewTokens: Int, width: Int): List<Int> {
-        val sourceLength = input.size.toLong()
-        val inputIds = longTensor(input)
-        val sourceMask = longTensor(LongArray(input.size) { 1 })
-        val encoded = encoder.run(mapOf("input_ids" to inputIds, "attention_mask" to sourceMask))
-        val batch = width.toLong()
-        // Every candidate reads the same source sentence.
-        val hidden = repeatRows(encoded.get(0) as OnnxTensor, width)
-        val mask = OnnxTensor.createTensor(env, LongBuffer.wrap(LongArray(width * input.size) { 1 }), longArrayOf(batch, sourceLength))
-        val emptyPast = pastNames.associateWith { emptyPast(it, batch) }
-
-        var alive = List(width) { i -> Hypothesis(emptyList(), if (i == 0) 0.0 else Double.NEGATIVE_INFINITY, 0) }
+    private fun search(
+        sentence: Map<String, OnnxTensor>,
+        maxNewTokens: Int,
+        width: Int,
+        cancelled: () -> Boolean,
+    ): List<Int> {
+        var alive = listOf(Hypothesis(emptyList(), 0.0, 0))
         val finished = ArrayList<Pair<List<Int>, Double>>()
-        // The first decoder step computes the encoder attention cache, which every later step reuses.
-        var first: OrtSession.Result? = null
+        val nothing = OnnxTensor.createTensor(env, FloatBuffer.allocate(0), longArrayOf(1, HEADS, 0, HEAD_SIZE))
         var previous: OrtSession.Result? = null
-        var selfCache: Map<String, OnnxTensor> = emptyMap()
         try {
-            var next = LongArray(width * 2) { if (it % 2 == 0) tokenizer.eos.toLong() else targetId.toLong() }
-            var stepLength = 2L
+            var next = longArrayOf(tokenizer.eos.toLong(), targetId)
             while (alive.first().tokens.size < maxNewTokens) {
-                val step = OnnxTensor.createTensor(env, LongBuffer.wrap(next), longArrayOf(batch, stepLength))
-                val useCache = OnnxTensor.createTensor(env, booleanArrayOf(first != null))
-                val feeds = HashMap<String, OnnxTensor>()
-                feeds["input_ids"] = step
-                feeds["encoder_attention_mask"] = mask
-                feeds["encoder_hidden_states"] = hidden
-                feeds["use_cache_branch"] = useCache
-                for (name in pastNames) {
-                    feeds[name] = when {
-                        first == null -> emptyPast.getValue(name)
-                        ".encoder." in name -> first.get(name.replace(PAST_PREFIX, PRESENT_PREFIX)).get() as OnnxTensor
-                        else -> selfCache.getValue(name)
+                if (cancelled()) throw CancellationException("Translation cancelled")
+                val last = previous
+                val result = longTensor(next, alive.size).use { input ->
+                    longTensor(LongArray(alive.size) { alive[it].row.toLong() }, null).use { rows ->
+                        val feeds = HashMap<String, OnnxTensor>(sentence)
+                        feeds["input_ids"] = input
+                        feeds["beam"] = rows
+                        for (name in pastNames) {
+                            feeds[name] = if (last == null) nothing
+                            else last.get(name.replace(PAST, PRESENT)).get() as OnnxTensor
+                        }
+                        decoder.run(feeds)
                     }
                 }
-                val result = try {
-                    decoder.run(feeds)
-                } finally {
-                    step.close()
-                    useCache.close()
-                    selfCache.values.forEach { it.close() }
-                    selfCache = emptyMap()
-                }
-                if (previous != null && previous !== first) previous.close()
                 previous = result
-                if (first == null) first = result
+                last?.close()
 
-                alive = advance(alive, result.get("logits").get() as OnnxTensor, width, finished)
-                if (finished.size >= width || alive.all { it.score == Double.NEGATIVE_INFINITY }) break
-                selfCache = reorderSelfCache(result, alive.map { it.parent })
-                next = LongArray(width) { alive[it].tokens.last().toLong() }
-                stepLength = 1L
+                val ids = (result.get("top_ids").get() as OnnxTensor).longBuffer
+                val scores = (result.get("top_scores").get() as OnnxTensor).floatBuffer
+                val perRow = ids.remaining() / alive.size
+                val candidates = alive.flatMapIndexed { row, hypothesis ->
+                    (0 until perRow).map { i ->
+                        Candidate(row, ids.get(row * perRow + i).toInt(), hypothesis.score + scores.get(row * perRow + i))
+                    }
+                }
+                val extended = advance(alive.map { it.tokens }, candidates, width, tokenizer.eos, finished)
+                if (extended.isEmpty() || finished.size >= width) break
+                alive = extended.map { Hypothesis(alive[it.row].tokens + it.token, it.score, it.row) }
+                next = LongArray(alive.size) { alive[it].tokens.last().toLong() }
             }
         } finally {
-            selfCache.values.forEach { it.close() }
-            if (previous != null && previous !== first) previous.close()
-            first?.close()
-            emptyPast.values.forEach { it.close() }
-            hidden.close()
-            mask.close()
-            encoded.close()
-            inputIds.close()
-            sourceMask.close()
+            previous?.close()
+            nothing.close()
         }
-        val best = finished.maxByOrNull { it.second }?.first
-        return best ?: alive.filter { it.score > Double.NEGATIVE_INFINITY }
-            .maxByOrNull { it.score / it.tokens.size.coerceAtLeast(1) }?.tokens.orEmpty()
+        return finished.maxByOrNull { it.second }?.first
+            ?: alive.maxByOrNull { it.score / it.tokens.size.coerceAtLeast(1) }!!.tokens
     }
 
-    /** Extends every candidate by one token and keeps the [width] best; completed ones go to [finished]. */
-    private fun advance(
-        alive: List<Hypothesis>,
-        logits: OnnxTensor,
-        width: Int,
-        finished: MutableList<Pair<List<Int>, Double>>,
-    ): List<Hypothesis> {
-        val shape = logits.info.shape
-        val positions = shape[1].toInt()
-        val vocab = shape[2].toInt()
-        val buffer = logits.floatBuffer
-        val perRow = width * 2
-        // (candidate row, token, total log-probability), best first.
-        val candidates = ArrayList<Triple<Int, Int, Double>>(width * perRow)
-        val values = FloatArray(vocab)
-        for (row in alive.indices) {
-            if (alive[row].score == Double.NEGATIVE_INFINITY) continue
-            buffer.position((row * positions + positions - 1) * vocab)
-            buffer.get(values)
-            val logZ = logSumExp(values)
-            for (token in topTokens(values, perRow)) {
-                candidates.add(Triple(row, token, alive[row].score + values[token] - logZ))
-            }
-        }
-        candidates.sortByDescending { it.third }
-
-        val next = ArrayList<Hypothesis>(width)
-        for ((rank, candidate) in candidates.withIndex()) {
-            val (row, token, score) = candidate
-            val tokens = alive[row].tokens
-            if (token == tokenizer.eos) {
-                // Like Hugging Face's beam search, only an ending that ranks among the top beams counts.
-                if (rank < width && tokens.isNotEmpty()) finished.add(tokens to score / (tokens.size + 1))
-                continue
-            }
-            val extended = tokens + token
-            // A candidate that starts repeating itself is dropped; the others carry on.
-            if (loopCut(extended) != null) continue
-            next.add(Hypothesis(extended, score, row))
-            if (next.size == width) break
-        }
-        // Keep the batch size fixed; padding rows never win.
-        while (next.size < width) {
-            val padding = next.firstOrNull() ?: Hypothesis(alive[0].tokens + tokenizer.eos, Double.NEGATIVE_INFINITY, 0)
-            next.add(Hypothesis(padding.tokens, Double.NEGATIVE_INFINITY, padding.parent))
-        }
-        return next
-    }
-
-    /** New self-attention caches whose row i is the cache of the candidate that row i grew from. */
-    private fun reorderSelfCache(result: OrtSession.Result, parents: List<Int>): Map<String, OnnxTensor> {
-        val reordered = HashMap<String, OnnxTensor>()
-        try {
-            for (name in pastNames) {
-                if (".encoder." in name) continue
-                val present = result.get(name.replace(PAST_PREFIX, PRESENT_PREFIX)).get() as OnnxTensor
-                val shape = present.info.shape
-                val source = present.floatBuffer
-                val rowSize = (source.capacity() / shape[0]).toInt()
-                val target = ByteBuffer.allocateDirect(source.capacity() * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-                val row = FloatArray(rowSize)
-                for (parent in parents) {
-                    source.position(parent * rowSize)
-                    source.get(row)
-                    target.put(row)
-                }
-                target.rewind()
-                reordered[name] = OnnxTensor.createTensor(env, target, shape)
-            }
-        } catch (e: Exception) {
-            reordered.values.forEach { it.close() }
-            throw e
-        }
-        return reordered
-    }
-
-    /** [count] copies of a [1, ...] tensor stacked into a batch. */
-    private fun repeatRows(tensor: OnnxTensor, count: Int): OnnxTensor {
-        val source = tensor.floatBuffer
-        val target = ByteBuffer.allocateDirect(source.capacity() * count * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-        repeat(count) {
-            source.rewind()
-            target.put(source)
-        }
-        target.rewind()
-        val shape = tensor.info.shape.copyOf().also { it[0] = count.toLong() }
-        return OnnxTensor.createTensor(env, target, shape)
-    }
-
-    private fun longTensor(values: LongArray): OnnxTensor =
-        OnnxTensor.createTensor(env, LongBuffer.wrap(values), longArrayOf(1, values.size.toLong()))
-
-    /** Zero-length cache tensor for the first decoder step: [batch, heads, 0, headSize]. */
-    private fun emptyPast(name: String, batch: Long = 1): OnnxTensor {
-        val shape = (decoder.inputInfo.getValue(name).info as TensorInfo).shape
-        val heads = shape.getOrNull(1)?.takeIf { it > 0 } ?: DEFAULT_HEADS
-        val headSize = shape.getOrNull(3)?.takeIf { it > 0 } ?: DEFAULT_HEAD_SIZE
-        return OnnxTensor.createTensor(env, FloatBuffer.allocate(0), longArrayOf(batch, heads, 0, headSize))
-    }
-
-    /** Index of the highest score at the last sequence position of a [1, seq, vocab] tensor. */
-    private fun argmaxLast(logits: OnnxTensor): Int {
-        val shape = logits.info.shape
-        val vocab = shape[2].toInt()
-        val buffer = logits.floatBuffer
-        val offset = (shape[1].toInt() - 1) * vocab
-        var best = 0
-        var bestScore = Float.NEGATIVE_INFINITY
-        for (i in 0 until vocab) {
-            val score = buffer.get(offset + i)
-            if (score > bestScore) {
-                bestScore = score
-                best = i
-            }
-        }
-        return best
-    }
+    /** A tensor of [rows] equal rows, or a plain list when [rows] is null. */
+    private fun longTensor(values: LongArray, rows: Int?): OnnxTensor = OnnxTensor.createTensor(
+        env, LongBuffer.wrap(values),
+        if (rows == null) longArrayOf(values.size.toLong()) else longArrayOf(rows.toLong(), (values.size / rows).toLong()),
+    )
 
     override fun close() {
         encoder.close()
         decoder.close()
     }
 
+    /** Continuing row [row] with [token] gives a total log-probability of [score]. */
+    internal data class Candidate(val row: Int, val token: Int, val score: Double)
+
     companion object {
+        /**
+         * One step of beam search: the best [width] ways to continue, out of [candidates].
+         * Completed translations go to [finished] with their average score. A greedy search
+         * ([width] = 1) that starts repeating itself ends there; with more candidates, the
+         * repeating one is dropped and the others carry on.
+         */
+        internal fun advance(
+            rows: List<List<Int>>,
+            candidates: List<Candidate>,
+            width: Int,
+            eos: Int,
+            finished: MutableList<Pair<List<Int>, Double>>,
+        ): List<Candidate> {
+            val next = ArrayList<Candidate>(width)
+            for ((rank, candidate) in candidates.sortedByDescending { it.score }.withIndex()) {
+                val tokens = rows[candidate.row]
+                if (candidate.token == eos) {
+                    // Like Hugging Face's beam search, only an ending that ranks among the top beams counts.
+                    if (rank < width && tokens.isNotEmpty()) finished += tokens to candidate.score / (tokens.size + 1)
+                    if (width == 1) break
+                    continue
+                }
+                val extended = tokens + candidate.token
+                val cut = loopCut(extended)
+                if (cut != null) {
+                    if (width > 1) continue
+                    finished += extended.take(cut) to candidate.score / extended.size
+                    break
+                }
+                next += candidate
+                if (next.size == width) break
+            }
+            return next
+        }
+
         /**
          * Greedy decoding can get stuck repeating itself ("… the the the …"). If the end of
          * [tokens] is such a loop, returns the length to cut back to (keeping one copy); else null.
@@ -338,10 +230,8 @@ class NllbTranslator(
         /**
          * Candidate translations the app keeps. On 100 caption-length FLORES-200 sentences
          * (English → Khmer, given lowercase and unpunctuated like speech-recognition output)
-         * two scored chrF 46.0 against 44.2 for greedy decoding, better in all of 1,000
-         * resampled test sets, for about 26% more time per sentence. Four were no better.
-         * A step costs little more than a greedy one because reading the model's weights
-         * dominates, not the number of candidates.
+         * two scored chrF 45.0 against 43.1 for greedy decoding, better in 996 of 1,000
+         * resampled test sets, for about 15% more time per sentence. Four were no better.
          */
         const val BEAMS = 2
 
@@ -349,12 +239,12 @@ class NllbTranslator(
         const val ENCODER_FILE = "encoder_model_quantized.onnx"
         const val DECODER_FILE = "decoder_model_merged_quantized.onnx"
 
-        private const val PAST_PREFIX = "past_key_values"
-        private const val PRESENT_PREFIX = "present"
+        private const val PAST = "past."
+        private const val PRESENT = "present."
         private const val MAX_INPUT_TOKENS = 120
         private const val MAX_OUTPUT_TOKENS = 160
-        private const val DEFAULT_HEADS = 16L
-        private const val DEFAULT_HEAD_SIZE = 64L
+        private const val HEADS = 16L
+        private const val HEAD_SIZE = 64L
         private const val MAX_LOOP_PERIOD = 10
 
         /** ML Kit / ISO language tag → NLLB language code, for every speech language the app offers. */
@@ -368,32 +258,4 @@ class NllbTranslator(
             "zh" to "zho_Hans",
         )
     }
-}
-
-/** log(sum(exp(values))), computed without overflow. */
-internal fun logSumExp(values: FloatArray): Double {
-    var max = Float.NEGATIVE_INFINITY
-    for (v in values) if (v > max) max = v
-    var sum = 0.0
-    for (v in values) sum += exp((v - max).toDouble())
-    return max + ln(sum)
-}
-
-/** Indices of the [count] largest [values], largest first. */
-internal fun topTokens(values: FloatArray, count: Int): IntArray {
-    val best = IntArray(count) { -1 }
-    val bestValues = FloatArray(count) { Float.NEGATIVE_INFINITY }
-    for (i in values.indices) {
-        val v = values[i]
-        if (v <= bestValues[count - 1]) continue
-        var j = count - 1
-        while (j > 0 && bestValues[j - 1] < v) {
-            bestValues[j] = bestValues[j - 1]
-            best[j] = best[j - 1]
-            j--
-        }
-        bestValues[j] = v
-        best[j] = i
-    }
-    return best.filter { it >= 0 }.toIntArray()
 }

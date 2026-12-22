@@ -9,24 +9,29 @@ Pick one under **Translation engine**:
 
 | | Offline | Gemini | Gemini Live |
 | --- | --- | --- | --- |
-| How | Vosk speech-to-text → ML Kit (or NLLB for Khmer) | Vosk speech-to-text → Gemini text translation | Audio → Gemini 3.5 Live Translate → translated speech + captions |
+| How | Vosk speech-to-text → ML Kit (or NLLB for Khmer) | Vosk speech-to-text → Gemini text translation | Audio → Gemini 4 Live Translate → translated speech + captions |
 | Spoken languages | 25 (chosen up front) | 25 (chosen up front) | 70+, detected automatically (Khmer included) |
 | Target languages | ~59 + Khmer | ~59 + Khmer + Live languages | 78 (Khmer included) |
-| Voice in headphones | Phone's text-to-speech voice | Phone's text-to-speech voice | Gemini's natural voice, close to real time |
+| Voice in headphones | Phone's text-to-speech voice | Phone's voice, or Gemini's natural voice if you turn it on | Gemini's natural voice, close to real time |
 | Needs | One-time model downloads | Internet + Gemini API key | Internet + Gemini API key |
 | What leaves the phone | Nothing | Caption text | The audio |
 
 ```
 Offline / Gemini:  audio ─▶ Vosk ─▶ TranslationPipeline ─▶ ML Kit / NLLB / Gemini ─▶ overlay
-                                                                              └──▶ text-to-speech ─▶ headphones
+                                                                              └──▶ phone's or Gemini's voice ─▶ headphones
 Gemini Live:       audio ─▶ LiveTranslator (WebSocket) ─▶ translated speech ─▶ headphones
                                                        └─▶ both transcripts ─▶ overlay
 ```
 
 **Gemini API key**: create one for free at <https://aistudio.google.com/apikey> and paste it
 into the key field. Both Gemini engines work on the free tier; Google limits free keys per
-minute and per day. Live Translate on a paid key costs about $0.037 per minute of audio
-(Google's pricing page, November 2026).
+minute and per day. On a paid key, Live Translate costs about $0.037 per minute of audio, and
+the Gemini engine's natural voice about $0.50 per hour of speech, $1 from January 2027
+(Google's pricing page, December 2026).
+
+| Helping Gemini translate | Choosing its voice |
+| --- | --- |
+| ![Gemini settings: topic, tone and your own words](docs/screenshots/gemini-settings.png) | ![Gemini's natural voice](docs/screenshots/gemini-voice.png) |
 
 ## Subtitles
 
@@ -92,7 +97,8 @@ immediately.
   numbers.
 - **Matching voice**: the phone voice reading translations speaks lower for men and higher for
   women and children. Android doesn't say whether a voice is male or female, so the same voice
-  is pitched up or down. Gemini Live imitates each speaker's voice by itself.
+  is pitched up or down. Set to **Automatic**, Gemini's natural voice changes between a man's, a
+  woman's and a young voice, and Gemini Live imitates each speaker.
 - **Transcripts**: speaker labels are saved ("Speaker 2 · Woman") and appear in the transcript
   screen, in .txt and .srt exports, and in the text sent for summaries.
 
@@ -132,6 +138,8 @@ one file per session. Turn this off under **Transcripts and summaries** in setti
   action items when there are decisions, tasks or questions. It is written in the translation
   language by default; you can pick the spoken language, the phone's language or English
   instead. While captions run, "Summarize so far" covers everything said up to that point.
+- **Tap a line to hear it** in the phone's voice, for example to repeat a sentence you missed;
+  tap again to stop. Running captions keep quiet meanwhile, and don't caption it.
 - **Share / Copy** the transcript, with its summary, as text.
 - **Save as file**: a text file (`.txt`), or a subtitle file (`.srt`) with the translation and
   original for each line, timed from when captions started.
@@ -157,43 +165,85 @@ Turn on **Speak the translation in my headphones**. Then:
   - **Start buffer**: each phrase starts after a ~0.25 s buffer, so network hiccups don't make
     it stutter.
   - **Catching up**: when it falls behind the video it speeds up in steps (×1.1, ×1.25, ×1.4)
-    and returns to normal speed gradually. Beyond 12 s behind, the oldest speech is skipped.
+    and returns to normal speed gradually. More than 12 s behind, it jumps from one pause to a
+    later one, so words aren't cut in half.
   - **Subtitles in sync**: translated subtitles appear when the voice says the words, not
     seconds earlier. This can be switched off.
+  - **Your choice of voice**: automatic (imitates the speaker), a woman's or a man's.
   - **Louder voice**: optional, so it stands out over the original audio.
-- **Phone voice**:
-  - **No gaps**: the next sentence is queued while the current one plays.
-  - **Voice choice**: an installed, high-quality voice is preferred over a network voice,
-    which adds a delay before each sentence.
-  - **Keeping up**: if sentences pile up, older ones are skipped and the voice talks a little
-    faster.
+- **Natural voice for the Gemini engine** (optional): finished sentences are read by Google's
+  speech model instead of the phone's voice. The next sentence is prepared while one plays. If
+  the speech takes longer than 4 s to come, or the key is out of quota, the phone's voice reads
+  the sentence and Gemini's is tried again later. It is off by default because it uses up the
+  key's quota, or costs money on a paid key.
+- **Phone voice**: the next sentence is queued while the current one plays, so there is no gap,
+  and an installed, high-quality voice is preferred over a network voice, which adds a delay
+  before each sentence.
+- **Keeping up** (phone and natural voice): translations often take longer to say than the
+  original. The app learns how fast the voice speaks, and with more waiting it talks up to 1.5
+  times faster. Only when speaking everything would take more than 12 s, it skips the oldest
+  sentences, never the newest.
+
+What that does, from replaying 47 minutes of read English (12 LibriSpeech speakers) through the
+app's rules for ending sentences and choosing what to speak, by how long the translation takes
+to say compared with the original (at 2.7 words a second). The delay is from when a sentence is
+recognized as finished to when its translation starts to be spoken, without the time it takes to
+translate:
+
+| Translation takes | Delay before, median (90%) | Delay now | Skipped before | Skipped now |
+| --- | --- | --- | --- | --- |
+| As long | 6.4 s (16.7) | 2.9 s (7.8) | 0.4% | 0.4% |
+| 1.25 times | 13.2 s (26.0) | 5.4 s (9.9) | 9.7% | 5.6% |
+| 1.5 times | 19.3 s (38.3) | 6.8 s (11.9) | 19.9% | 14.7% |
+
+The price is speed: on average the voice talks 1.36 times as fast as normal in the middle row
+(1.17 before). Real videos have more pauses than read books, which gives it more time.
 
 For the Offline and Gemini engines, the settings screen checks that your phone has a
 text-to-speech voice for the target language, offers to download it, and has a **Test voice**
-button. Speech Services by Google includes Khmer.
+button (it plays Gemini's voice when that is on). Speech Services by Google includes Khmer.
 
 ## Translation quality
 
 - **Context**: Gemini receives the last three captions and their translations, so names,
   pronouns and terms stay consistent. It is told the text comes from speech recognition, so it
-  can fix misheard words.
-- **Model**: Gemini uses `gemini-3.5-flash-lite` (low latency, tuned for translation) and falls
-  back to `gemini-flash-latest` if a key can't use it.
-- **No dropped sentences**: if sentences pile up, or Google's rate limit is hit, they are
-  merged and translated together after the pause.
-- **Topic hint**: an optional "What are you watching?" field ("football match", "physics
-  lecture") is passed to both Gemini engines, to get names and specialist terms right.
+  can fix misheard words, and whether the speaker sounds like a man, a woman or a child, so it
+  can pick fitting polite words.
+- **Topic, tone and your own words** (both Gemini engines): say what you are watching
+  ("football match", "physics lecture"), choose a natural, polite or casual tone, and list names
+  and terms under **My words**: `word = translation` is always translated that way, and a word on
+  its own line is never translated.
+- **Shorter sentences**: fluent speakers rarely pause long enough for the speech recognizer to
+  end a sentence, so the app also ends long ones at short, quiet pauses. In 20 minutes of read
+  English (8 LibriSpeech speakers) a sentence was finished after 4.6 s instead of 9.2 s
+  (median), for slightly more word errors (11.0% instead of 10.7%). Translations into Khmer
+  were as good in pieces as whole (chrF 42.7 and 42.6 on 60 long sentences).
+- **Finished sentences first**: Gemini also translates the sentence still being spoken, every 6
+  seconds from 10 words on, but drops that work as soon as a finished sentence is waiting.
+- **Model**: Gemini uses `gemini-3.5-flash-lite` (low latency, tuned for translation). When it is
+  out of quota or overloaded, `gemini-flash-latest` steps in, whose quota is counted
+  separately; it also replaces the first model for keys that can't use that one.
+- **No dropped sentences**: a request that fails or takes longer than 10 s is sent again, up to
+  three times. If sentences pile up, or Google's rate limit is hit, they are merged and
+  translated together after the pause.
 - **Sentence clean-up**: finished sentences get a capital letter and end punctuation before
   translation.
 - **Chinese and Japanese**: the word spaces that speech recognition inserts are removed.
 - **Offline Khmer**: the model's space after every word is replaced by invisible joiners, so it
-  reads like normal Khmer. Decoding loops are cut.
+  reads like normal Khmer. Decoding loops are cut. The sentence still being spoken is translated
+  too, as often as the phone can manage.
+- **Offline Khmer speed**: the published model file converts its whole 256,000-entry vocabulary
+  table from 8-bit to 32-bit numbers for every word it writes. The app brings its own small
+  description of the model (`app/src/main/assets/nllb`, made by `tools/nllb_graphs.py`) that
+  leaves this out and reads the weights from the same published files. On 100 caption-length
+  FLORES-200 sentences and a 4-core PC, a sentence took about 0.5 s instead of 9 s, with 0.6 GB
+  of memory instead of 3.9 GB. The quality stayed the same (chrF 39.8 instead of 39.7, spaces
+  included). Phones are slower than that PC; it hasn't been timed on one yet.
 - **Offline Khmer beam search**: NLLB keeps two candidate translations and returns the more
-  likely complete one, instead of always taking the single most likely next word. On 100
-  caption-length English sentences from the FLORES-200 test set, given lowercase and without
-  punctuation like speech-recognition output, chrF (character overlap with professional Khmer
-  translations) rose from 44.2 to 46.0, better in all of 1,000 resampled test sets. Each
-  sentence takes about a quarter longer; four candidates scored no better.
+  likely complete one, instead of always taking the single most likely next word. On the same
+  100 sentences, given lowercase and without punctuation like speech-recognition output, chrF
+  (character overlap with professional Khmer translations, spaces ignored) rose from 43.1 to
+  45.0, better in 996 of 1,000 resampled test sets, for about 15% more time per sentence.
 
 ## Build
 
@@ -206,9 +256,9 @@ Requires JDK 17+ and the Android SDK (platform 36).
 
 Every push also builds the APK in GitHub Actions (see the run's **Artifacts**).
 
-`./gradlew testDebugUnitTest -Pscreenshots` also renders the subtitle UI to
-`app/build/screenshots/` with Robolectric (it downloads Robolectric's Android runtime, ~200 MB,
-so it is off by default).
+`./gradlew testDebugUnitTest -Pscreenshots` also tests the settings, the Quick Settings button
+and the transcript screen, and renders pictures of the UI to `app/build/screenshots/`, with
+Robolectric (it downloads Robolectric's Android runtime, ~200 MB, so it is off by default).
 
 `NllbModelTest` runs the real offline Khmer model on a desktop JVM when `NLLB_DIR` points at a
 folder with `tokenizer.json` and the two `.onnx` files; it is skipped otherwise. The Gemini
@@ -225,6 +275,10 @@ real voiceprints when `SPEAKERS_DATA` points at a file of exported voiceprints
 2. Tap **Start captions** and grant: microphone/audio recording, "Display over other apps",
    and (for device audio) the screen-capture prompt.
 3. Switch to any app. Drag the caption box up or down; tap ✕ or the notification to stop.
+
+**Quick Settings button**: tap **Add a Quick Settings button** at the bottom of the settings
+screen. Afterwards you can start captions with your saved settings from any app, by swiping
+down and tapping **Live captions**; tap it again to stop them.
 
 ## Device audio without the screen-sharing question
 
@@ -260,34 +314,39 @@ The settings screen shows the right command under **Audio source**; tap it to co
   128 MB) made about a quarter fewer word errors on LibriSpeech (7.6% vs 10.1% on clean speech,
   17.1% vs 21.1% on harder speech) but needed 4.3 times the processing, more than most phones
   can keep up with live, so the app keeps the small models.
-- **Gemini Live is a preview model**: Google may change it. The app reconnects about every 10
-  minutes when Google ends the connection, which can cost a moment of speech.
-- **Offline Khmer** needs a 910 MB download and takes a few seconds per sentence. Most of that
-  time goes on the published model file converting its whole 256,000-entry vocabulary table
-  from 8-bit to 32-bit numbers for every word it writes; fixing that needs a re-exported model.
+- **Gemini Live connections** last up to an hour (`gemini-4-live-translate`). The app opens the
+  next one before the old one ends. Keys that can't use that model get the older
+  `gemini-3.5-live-translate-preview`.
+- **Offline Khmer** needs a 650 MB download and is less accurate than Gemini.
   NLLB-200 is licensed CC-BY-NC 4.0 (non-commercial use only).
 
 ## Code map
 
 | File | Role |
 | --- | --- |
-| `MainActivity` | Settings screen, permission flow, voice check and preview |
+| `MainActivity` | Settings screen, voice check and preview |
+| `CaptionStarter` | Starting captions: permissions and Android's screen-sharing question |
+| `CaptionTileService` | The Quick Settings button |
 | `CapturePrompt` | Whether Android's screen-sharing question is turned off, and the adb commands |
 | `CaptionService` | Foreground service: capture → recognise/translate → overlay and voice |
 | `CaptionOverlay` | Floating, draggable subtitle window and its toolbar (pause, voice, size, style, lock…) |
 | `SubtitleView` | The caption box: styles, outlined text, newest lines at the bottom, status dot |
 | `CaptionScheduler` | Shows Gemini Live's text when its voice speaks it, in order |
 | `Sentences` | Finds sentence ends; `SentenceBuffer` holds caption text as sentences |
+| `SentenceCutter` | Ends long sentences at short pauses while listening |
 | `Speakers` | Pitch tracking, man/woman/child, and telling speakers apart (`SpeakerTracker`) |
-| `TranslationPipeline` | What to translate when: merging, context, rate-limit back-off |
+| `TranslationPipeline` | What to translate when: drafts, merging, context, trying again, rate limits |
+| `TranslationStyle` | Topic, tone and the user's own words, as instructions for Gemini |
 | `TextTranslator` | ML Kit, Gemini and offline-Khmer translators |
 | `LiveTranslate` | Gemini Live Translate WebSocket session and reconnecting manager |
 | `VoiceOutput` | Text-to-speech voice, PCM player, ducking, headphone detection |
-| `SpeechQueue` | Which sentences to speak and how fast (`PlaybackPacing` for Gemini's voice) |
+| `NaturalVoice` | Gemini's speech model for finished sentences, with the phone's voice as backup |
+| `SpeechQueue` | Which sentences to speak and how fast (`PlaybackPacing` and `PauseSkipper` for Gemini Live) |
 | `Transcript` | Saving sessions (`TranscriptStore`), and text/.srt export (`TranscriptFormat`) |
 | `Gemini` | Shared Gemini API calls and model fallback; `Summarizer` |
 | `TranscriptsActivity`, `TranscriptActivity` | Saved sessions; one transcript with summary, share and save |
 | `Languages`, `TextTidy` | Target language catalog per engine; text clean-up |
 | `NllbTranslator`, `NllbTokenizer` | Offline NLLB-200 inference (greedy or beam search) and its tokenizer |
-| `ModelManager` | Downloads and unpacks speech models |
+| `tools/nllb_graphs.py` | Makes the model descriptions in `app/src/main/assets/nllb` |
+| `ModelManager` | Downloads (parts of) model files, checks and unpacks them |
 | `CaptionLine` | Rolling subtitle text buffers |

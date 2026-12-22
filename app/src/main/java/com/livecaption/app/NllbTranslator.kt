@@ -49,6 +49,9 @@ class NllbTranslator(
             OrtSession.SessionOptions().use { options ->
                 options.setIntraOpNumThreads(threads)
                 options.addConfigEntry("session.model_external_initializers_file_folder_path", modelDir.path)
+                // ONNX Runtime has separate, young code for the matrix unit (SME) of the newest phones,
+                // which has crashed on some of them. Without it, they calculate like all other phones.
+                options.addConfigEntry("mlas.disable_kleidiai", "1")
                 options.configure()
                 env.createSession(graph, options)
             }

@@ -916,7 +916,7 @@ class CaptionService : Service() {
 
     private fun bufferBytes(): Int {
         val min = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        return maxOf(min, SAMPLE_RATE * 2) // at least one second
+        return maxOf(min, SAMPLE_RATE * 2 * BUFFER_SECONDS)
     }
 
     private fun status(message: String) {
@@ -995,6 +995,13 @@ class CaptionService : Service() {
     companion object {
         private const val TAG = "CaptionService"
         private const val SAMPLE_RATE = 16_000
+
+        /**
+         * Room for sound that waits while the phone is busy; what doesn't fit is lost. The end of a
+         * sentence took 0.7 s to recognize at worst while Khmer was being translated next to it on
+         * two PC cores, and phones are slower.
+         */
+        private const val BUFFER_SECONDS = 5
         private const val NOTIFICATION_ID = 1
         private const val CHANNEL_ID = "captions"
         private const val ACTION_STOP = "com.livecaption.app.STOP"

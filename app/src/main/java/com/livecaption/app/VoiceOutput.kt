@@ -197,6 +197,14 @@ class TtsVoice(
     private val inEngine = LinkedHashMap<String, Spoken>()
     private var nextId = 0
 
+    /** An engine that crashed, or was updated, never reports the sentences it had: go on without them. */
+    private val giveUp = Runnable {
+        tts.stop()
+        inEngine.clear()
+        pump()
+        expectReport()
+    }
+
     init {
         tts.setAudioAttributes(VoiceAudio.attributes)
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -223,8 +231,10 @@ class TtsVoice(
 
     override fun speak(text: String, voice: VoiceType, hurry: Float) {
         if (text.isBlank()) return
+        val wasIdle = !isSpeaking
         queue.add(Utterance(text, voice, hurry))
         pump()
+        if (wasIdle) expectReport()
         queue.trim(aheadMs())
     }
 
@@ -236,6 +246,13 @@ class TtsVoice(
         val start = spoken.startedAt
         if (at != null && start != null) time.learn(spoken.text, ((at - start) * spoken.speed).toLong())
         pump()
+        expectReport()
+    }
+
+    /** The engine should be done with a sentence long before [giveUp] runs. */
+    private fun expectReport() {
+        main.removeCallbacks(giveUp)
+        if (isSpeaking) main.postDelayed(giveUp, inEngine.values.sumOf { it.expectedMs } * 3 + NO_REPORT_MS)
     }
 
     /** How long the engine still needs for the sentences it already has. */
@@ -262,6 +279,7 @@ class TtsVoice(
     override fun stop() {
         queue.clear()
         inEngine.clear()
+        main.removeCallbacks(giveUp)
         tts.stop()
         onSpeaking(false)
     }
@@ -277,6 +295,7 @@ class TtsVoice(
 
         /** Faster than this, speech is hard to follow. */
         private const val MAX_RATE = 2.4f
+        private const val NO_REPORT_MS = 10_000L
 
         /**
          * Pitch for the phone's voice by who is speaking. Android doesn't say whether a voice is

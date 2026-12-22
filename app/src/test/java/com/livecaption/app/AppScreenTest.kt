@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
@@ -33,11 +34,12 @@ import org.robolectric.shadows.ShadowSettings
 import org.robolectric.shadows.ShadowTextToSpeech
 import org.robolectric.shadows.ShadowToast
 import java.lang.reflect.Proxy
+import java.time.Duration
 import java.util.Locale
 
 /**
- * The app's screens and its Quick Settings button, on a simulated Android. Only runs with
- * `./gradlew testDebugUnitTest -Pscreenshots`.
+ * The app's screens, its Quick Settings button and the phone's voice, on a simulated Android.
+ * Only runs with `./gradlew testDebugUnitTest -Pscreenshots`.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w393dp-h852dp-xxhdpi")
@@ -331,6 +333,29 @@ class AppScreenTest {
         screen.layout()
         assertFalse(screen.line(1).isActivated)
         assertEquals(app.getString(R.string.voice_none, "Khmer"), ShadowToast.getTextOfLatestToast())
+    }
+
+    // endregion
+
+    // region The phone's voice
+
+    @Test
+    fun voiceGoesOnAfterTheSpeechEngineCrashed() {
+        val tts = TextToSpeech(app, null)
+        val engine = shadowOf(tts)
+        var speaking = false
+        val voice = TtsVoice(tts, 1f, SystemClock::elapsedRealtime) { speaking = it }
+        val reports = engine.utteranceProgressListener
+        tts.setOnUtteranceProgressListener(null) // It crashed: the sentences it has are never reported.
+        listOf("One.", "Two.", "Three.").forEach { voice.speak(it) }
+        idle()
+        assertEquals(listOf("One.", "Two."), engine.spokenTextList.toList())
+        assertTrue(speaking)
+
+        tts.setOnUtteranceProgressListener(reports)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30))
+        assertEquals(listOf("One.", "Two.", "Three."), engine.spokenTextList.toList())
+        assertFalse("other apps get their volume back", speaking)
     }
 
     // endregion

@@ -225,7 +225,8 @@ button (it plays Gemini's voice when that is on). Speech Services by Google incl
   separately; it also replaces the first model for keys that can't use that one.
 - **No dropped sentences**: a request that fails or takes longer than 10 s is sent again, up to
   three times. If sentences pile up, or Google's rate limit is hit, they are merged and
-  translated together after the pause.
+  translated together after the pause. What is said while the phone is too busy to listen waits
+  up to 5 s to be recognized.
 - **Sentence clean-up**: finished sentences get a capital letter and end punctuation before
   translation.
 - **Chinese and Japanese**: the word spaces that speech recognition inserts are removed.
@@ -238,7 +239,9 @@ button (it plays Gemini's voice when that is on). Speech Services by Google incl
   leaves this out and reads the weights from the same published files. On 100 caption-length
   FLORES-200 sentences and a 4-core PC, a sentence took about 0.5 s instead of 9 s, with 0.6 GB
   of memory instead of 3.9 GB. The quality stayed the same (chrF 39.8 instead of 39.7, spaces
-  included). Phones are slower than that PC; it hasn't been timed on one yet.
+  included). Phone processors calculate slightly differently, but translate as well: 39.5 on an
+  emulated Cortex-A76, a difference within chance. Phones are slower than that PC; it hasn't
+  been timed on one yet.
 - **Offline Khmer beam search**: NLLB keeps two candidate translations and returns the more
   likely complete one, instead of always taking the single most likely next word. On the same
   100 sentences, given lowercase and without punctuation like speech-recognition output, chrF
@@ -256,9 +259,10 @@ Requires JDK 17+ and the Android SDK (platform 36).
 
 Every push also builds the APK in GitHub Actions (see the run's **Artifacts**).
 
-`./gradlew testDebugUnitTest -Pscreenshots` also tests the settings, the Quick Settings button
-and the transcript screen, and renders pictures of the UI to `app/build/screenshots/`, with
-Robolectric (it downloads Robolectric's Android runtime, ~200 MB, so it is off by default).
+`./gradlew testDebugUnitTest -Pscreenshots` also tests the settings, the Quick Settings button,
+the phone's voice and the transcript screen, and renders pictures of the UI to
+`app/build/screenshots/`, with Robolectric (it downloads Robolectric's Android runtime,
+~200 MB, so it is off by default).
 
 `NllbModelTest` runs the real offline Khmer model on a desktop JVM when `NLLB_DIR` points at a
 folder with `tokenizer.json` and the two `.onnx` files; it is skipped otherwise. The Gemini

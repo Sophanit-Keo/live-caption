@@ -40,6 +40,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -132,7 +133,7 @@ class CaptionService : Service() {
     private val liveOutput = StringBuilder()
     private var liveSegmentStart: Long? = null
 
-    /** Microphone + phone speaker: the microphone would hear our own voice, so it is muted while we speak. */
+    /** Microphone + phone speaker: the microphone would hear the app's own voice, so it is muted meanwhile. */
     @Volatile private var muteInput = false
     private var warnedRateLimit = false
     private var warnedError = false
@@ -647,15 +648,11 @@ class CaptionService : Service() {
     // region Spoken translation
 
     private fun startVoice() {
-        if (target == null) {
-            overlay?.setVoiceButton(VoiceButton.HIDDEN)
-            return
-        }
         focus = VoiceFocus(this, prefs.duckOthers) { stopSpeaking() }
         val monitor = HeadphoneMonitor(this).also { headphones = it }
         monitor.start()
         scope.launch {
-            monitor.connected.collect {
+            monitor.connected.combine(CaptionState.readingAloud) { _, _ -> }.collect {
                 if (!voiceAllowed()) stopSpeaking()
                 updateInputMute()
                 updateVoiceButton()
@@ -665,7 +662,8 @@ class CaptionService : Service() {
 
     private val headphonesConnected get() = headphones?.connected?.value == true
 
-    private fun voiceAllowed() = voiceOn && target != null && (headphonesConnected || prefs.allowSpeaker)
+    private fun voiceAllowed() =
+        voiceOn && target != null && (headphonesConnected || prefs.allowSpeaker) && !CaptionState.readingAloud.value
 
     private fun toggleVoice() {
         voiceOn = !voiceOn
@@ -757,7 +755,7 @@ class CaptionService : Service() {
     }
 
     private fun updateInputMute() {
-        muteInput = useMic && voiceSpeaking && !headphonesConnected
+        muteInput = useMic && (voiceSpeaking || CaptionState.readingAloud.value) && !headphonesConnected
     }
 
     // endregion

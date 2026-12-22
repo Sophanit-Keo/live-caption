@@ -4,7 +4,9 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:paddingTop="4dp">
+    android:paddingLeft="8dp"
+    android:paddingTop="4dp"
+    android:paddingRight="8dp">
 
     <TextView
         android:id="@+id/title"
@@ -118,6 +120,14 @@
         android:layout_marginBottom="4dp"
         android:text="@string/transcript_lines_heading"
         android:textAppearance="?attr/textAppearanceTitleMedium" />
+
+    <TextView
+        android:id="@+id/tapHint"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="4dp"
+        android:text="@string/transcript_tap_hint"
+        android:textAppearance="?attr/textAppearanceBodySmall" />
 
     <TextView
         android:id="@+id/noLines"

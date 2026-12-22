@@ -19,6 +19,12 @@ object CaptionState {
     /** The floating captions ignore touches (see [CaptionOverlay.setLocked]). */
     val locked = MutableStateFlow(false)
 
+    /**
+     * A line of a transcript is being read aloud. Captions keep quiet meanwhile, and don't
+     * listen to it through the microphone.
+     */
+    val readingAloud = MutableStateFlow(false)
+
     /** Id of the transcript being recorded right now, if any. */
     val currentTranscript = MutableStateFlow<String?>(null)
 

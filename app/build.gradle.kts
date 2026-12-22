@@ -43,12 +43,12 @@ android {
             it.systemProperty("voice.data", System.getenv("VOICE_DATA") ?: "")
             it.systemProperty("speakers.sweep", System.getenv("SPEAKERS_SWEEP") ?: "")
             it.maxHeapSize = "3g"
-            // Screenshots of the subtitle UI need Robolectric's Android runtime (a large
-            // download), so they only run with -Pscreenshots.
+            // Tests of the screens, and pictures of them, need Robolectric's Android runtime (a
+            // large download), so they only run with -Pscreenshots.
             if (project.hasProperty("screenshots")) {
                 it.systemProperty("screenshots.dir", layout.buildDirectory.dir("screenshots").get().asFile.path)
             } else {
-                it.exclude("**/*ScreenshotTest*")
+                it.exclude("**/*ScreenshotTest*", "**/*ScreenTest*")
             }
         }
     }

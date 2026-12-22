@@ -1,28 +1,21 @@
 package com.livecaption.app
 
-import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.media.projection.MediaProjectionConfig
-import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
 import android.text.style.TypefaceSpan
 import android.os.Bundle
-import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.core.text.buildSpannedString
 import androidx.core.text.inSpans
@@ -36,6 +29,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.livecaption.app.databinding.ActivityMainBinding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -49,22 +43,13 @@ class MainActivity : AppCompatActivity() {
     /** Entries of the "Translate to" list; null is "no translation". */
     private var targets: List<TargetLanguage?> = emptyList()
 
-    /** Text-to-speech instance used to check and preview the voice for the chosen language. */
+    /** Used to check and preview the phone's voice for the chosen language, and Gemini's. */
     private var previewTts: TextToSpeech? = null
+    private var previewPlayer: PcmPlayer? = null
+    private var previewJob: Job? = null
     private var voiceCheck: Job? = null
 
-    private val requestPermissions =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
-            if (granted[Manifest.permission.RECORD_AUDIO] == true) startCaptions()
-            else toast(R.string.need_mic_permission)
-        }
-
-    private val requestCapture =
-        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            val data = result.data
-            if (result.resultCode == RESULT_OK && data != null) CaptionService.start(this, result.resultCode, data)
-            else toast(R.string.capture_denied)
-        }
+    private val starter = CaptionStarter(this) { if (it == CaptionStarter.Outcome.STARTED) releasePreview() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -80,7 +65,7 @@ class MainActivity : AppCompatActivity() {
 
         bindSettings()
         binding.toggle.setOnClickListener {
-            if (CaptionState.status.value.isActive) CaptionService.stop(this) else startCaptions()
+            if (CaptionState.status.value.isActive) CaptionService.stop(this) else starter.start()
         }
 
         lifecycleScope.launch {
@@ -165,6 +150,23 @@ class MainActivity : AppCompatActivity() {
         apiKey.doAfterTextChanged { prefs.geminiApiKey = it?.toString()?.trim().orEmpty() }
         topic.setText(prefs.topic)
         topic.doAfterTextChanged { prefs.topic = it?.toString().orEmpty() }
+        tone.check(
+            when (prefs.tone) {
+                Tone.NATURAL -> R.id.toneNatural
+                Tone.POLITE -> R.id.tonePolite
+                Tone.CASUAL -> R.id.toneCasual
+            },
+        )
+        tone.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            prefs.tone = when (checkedId) {
+                R.id.tonePolite -> Tone.POLITE
+                R.id.toneCasual -> Tone.CASUAL
+                else -> Tone.NATURAL
+            }
+        }
+        terms.setText(prefs.terms)
+        terms.doAfterTextChanged { prefs.terms = it?.toString().orEmpty() }
 
         sourceLanguage.adapter = dropdown(SpeechLanguage.ALL)
         sourceLanguage.setSelection(SpeechLanguage.ALL.indexOf(SpeechLanguage.byModelName(prefs.sourceModel)))
@@ -190,6 +192,26 @@ class MainActivity : AppCompatActivity() {
         voiceEnabled.setOnCheckedChangeListener { _, checked ->
             prefs.voiceEnabled = checked
             refreshVoice()
+        }
+        naturalVoice.isChecked = prefs.naturalVoice
+        naturalVoice.setOnCheckedChangeListener { _, checked ->
+            prefs.naturalVoice = checked
+            refreshVoice()
+        }
+        voiceChoice.check(
+            when (prefs.voiceChoice) {
+                VoiceChoice.AUTO -> R.id.voiceAuto
+                VoiceChoice.WOMAN -> R.id.voiceWoman
+                VoiceChoice.MAN -> R.id.voiceMan
+            },
+        )
+        voiceChoice.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            prefs.voiceChoice = when (checkedId) {
+                R.id.voiceWoman -> VoiceChoice.WOMAN
+                R.id.voiceMan -> VoiceChoice.MAN
+                else -> VoiceChoice.AUTO
+            }
         }
         voiceRate.value = prefs.voiceRate.coerceIn(voiceRate.valueFrom, voiceRate.valueTo)
         voiceRate.addOnChangeListener { _, value, _ -> prefs.voiceRate = value }
@@ -231,6 +253,7 @@ class MainActivity : AppCompatActivity() {
         saveTranscripts.isChecked = prefs.saveTranscripts
         saveTranscripts.setOnCheckedChangeListener { _, checked -> prefs.saveTranscripts = checked }
         openTranscripts.setOnClickListener { startActivity(Intent(this@MainActivity, TranscriptsActivity::class.java)) }
+        addTile.setOnClickListener { CaptionTileService.add(this@MainActivity) }
         loadSubtitleSettings()
 
         onEngineChanged()
@@ -290,7 +313,6 @@ class MainActivity : AppCompatActivity() {
             },
         )
         onlineSettings.isVisible = current.needsApiKey
-        voiceBoost.isVisible = current == TranslationEngine.LIVE
         syncCaptions.isVisible = current == TranslationEngine.LIVE
         // Gemini Live recognises the spoken language by itself.
         sourceLanguage.isVisible = current != TranslationEngine.LIVE
@@ -325,6 +347,10 @@ class MainActivity : AppCompatActivity() {
         releasePreview()
         val target = selectedTarget()
         voiceSettings.isVisible = prefs.voiceEnabled
+        naturalVoiceSettings.isVisible = target != null && prefs.engine == TranslationEngine.GEMINI
+        val geminiSpeaks = target != null && (prefs.engine == TranslationEngine.LIVE || naturalVoiceOn)
+        voiceChoiceSettings.isVisible = geminiSpeaks
+        voiceBoost.isVisible = geminiSpeaks
         ttsSettings.isVisible = false
         when {
             target == null -> voiceHint.setText(R.string.voice_hint_no_target)
@@ -336,12 +362,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Finished sentences are read by Gemini's voice instead of the phone's. */
+    private val naturalVoiceOn get() = prefs.engine == TranslationEngine.GEMINI && prefs.naturalVoice
+
     private fun checkPhoneVoice(target: TargetLanguage) = with(binding) {
         val name = target.displayName(resources.configuration.locales[0])
         ttsSettings.isVisible = true
         voiceStatus.text = getString(R.string.voice_checking, name)
         installVoice.isVisible = false
-        testVoice.isVisible = false
+        testVoice.isVisible = naturalVoiceOn
         voiceCheck = lifecycleScope.launch {
             when (val result = PhoneVoices.find(this@MainActivity, target.voiceLocale)) {
                 is VoiceLookup.Ready -> {
@@ -366,16 +395,45 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun previewVoice() {
-        val tts = previewTts ?: return
         val target = selectedTarget() ?: return
+        if (naturalVoiceOn) return previewNaturalVoice(target)
+        val tts = previewTts ?: return
         tts.setAudioAttributes(VoiceAudio.attributes)
         tts.setSpeechRate(prefs.voiceRate)
         tts.speak(voiceSample(target), TextToSpeech.QUEUE_FLUSH, null, "preview")
     }
 
+    private fun previewNaturalVoice(target: TargetLanguage) {
+        if (prefs.geminiApiKey.isEmpty()) return toast(R.string.need_api_key)
+        val player = previewPlayer ?: PcmPlayer(GeminiSpeech.SAMPLE_RATE, prefs.voiceBoost, catchesUp = false) {}
+            .also { previewPlayer = it }
+        player.flush()
+        player.setBoost(prefs.voiceBoost)
+        player.setSpeed(prefs.voiceRate)
+        previewJob?.cancel()
+        previewJob = lifecycleScope.launch {
+            // The voice takes a moment to arrive; another tap would only start over.
+            binding.testVoice.isEnabled = false
+            try {
+                val voice = prefs.voiceChoice.presetFor(VoiceType.UNKNOWN)
+                GeminiSpeech(prefs.geminiApiKey).speak(voiceSample(target), voice, player::enqueue)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val message = getString(R.string.natural_voice_failed, e.message ?: e.javaClass.simpleName)
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+            } finally {
+                binding.testVoice.isEnabled = true
+            }
+        }
+    }
+
     private fun releasePreview() {
         previewTts?.shutdown()
         previewTts = null
+        previewJob?.cancel()
+        previewPlayer?.release()
+        previewPlayer = null
     }
 
     private fun installVoiceData(enginePackage: String) {
@@ -398,44 +456,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startCaptions() {
-        val needed = buildList {
-            add(Manifest.permission.RECORD_AUDIO)
-            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
-        }.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
-        // Notifications are optional; only the microphone permission blocks starting.
-        if (Manifest.permission.RECORD_AUDIO in needed) {
-            requestPermissions.launch(needed.toTypedArray())
-            return
-        }
-        if (!Settings.canDrawOverlays(this)) {
-            toast(R.string.need_overlay_permission)
-            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:$packageName".toUri()))
-            return
-        }
-        if (prefs.engine.needsApiKey && prefs.geminiApiKey.isEmpty()) {
-            toast(R.string.need_api_key)
-            return
-        }
-        if (prefs.engine == TranslationEngine.LIVE && selectedTarget() == null) {
-            toast(R.string.live_needs_target)
-            return
-        }
-        releasePreview()
-        if (prefs.useMicrophone) {
-            CaptionService.start(this)
-        } else {
-            val manager = getSystemService(MediaProjectionManager::class.java)
-            // Capture the whole device (not a single app) so captions follow the user across apps.
-            val intent = if (Build.VERSION.SDK_INT >= 34) {
-                manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
-            } else {
-                manager.createScreenCaptureIntent()
-            }
-            requestCapture.launch(intent)
-        }
-    }
-
     private fun showStatus(status: CaptionStatus) = with(binding) {
         toggle.setText(if (status.isActive) R.string.stop else R.string.start)
         progress.visibility = if (status is CaptionStatus.Preparing) View.VISIBLE else View.INVISIBLE
@@ -449,12 +469,10 @@ class MainActivity : AppCompatActivity() {
         val editable = !status.isActive
         // Looks and voice settings apply to running captions at once.
         listOf(
-            engineOffline, engineGemini, engineLive, apiKeyLayout, topicLayout, sourceLanguage, targetLanguage,
-            sourceDevice, sourceMic, saveTranscripts, identifySpeakers,
+            engineOffline, engineGemini, engineLive, apiKeyLayout, topicLayout, toneNatural, tonePolite, toneCasual,
+            termsLayout, sourceLanguage, targetLanguage, sourceDevice, sourceMic, saveTranscripts, identifySpeakers,
         ).forEach { it.isEnabled = editable }
     }
-
-    private val CaptionStatus.isActive get() = this is CaptionStatus.Preparing || this is CaptionStatus.Running
 
     private fun <T> dropdown(items: List<T>) =
         ArrayAdapter(this, android.R.layout.simple_spinner_item, items).apply {

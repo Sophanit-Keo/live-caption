@@ -181,11 +181,24 @@ class SubtitleScreenshotTest {
 
     @Test
     fun settingsScreen() {
-        val activity = Robolectric.buildActivity(MainActivity::class.java).setup().get()
-        val scroll = activity.findViewById<ScrollView>(R.id.root)
-        val content = scroll.getChildAt(0)
-        content.setBackgroundColor(Color.WHITE)
-        save(content, "settings.png", backdrop = false)
+        fun render(name: String) {
+            val activity = Robolectric.buildActivity(MainActivity::class.java).setup().get()
+            val scroll = activity.findViewById<ScrollView>(R.id.root)
+            val content = scroll.getChildAt(0)
+            content.setBackgroundColor(Color.WHITE)
+            save(content, name, backdrop = false)
+        }
+        render("settings.png")
+        Prefs(context).apply {
+            engine = TranslationEngine.GEMINI
+            targetTag = TargetLanguage.KHMER
+            geminiApiKey = "not-a-real-key"
+            topic = "a drama about a family company"
+            tone = Tone.POLITE
+            terms = "Mr. Sok = លោក សុខ\nAngkor Wat = អង្គរវត្ត\nLive Caption"
+            naturalVoice = true
+        }
+        render("settings-gemini.png")
     }
 
     @Test

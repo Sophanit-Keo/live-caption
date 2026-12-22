@@ -16,7 +16,7 @@
     <string name="spoken_language_auto">Detected automatically by Gemini Live (70+ languages, including Khmer).</string>
     <string name="translate_to">Translate to</string>
     <string name="no_translation">No translation (captions only)</string>
-    <string name="khmer_offline_hint">Works without internet after a one-time 910 MB download (use Wi-Fi). Slower and less accurate than Gemini: the Khmer line appears a few seconds after each sentence ends. Needs a phone with about 6 GB of RAM or more.</string>
+    <string name="khmer_offline_hint">Works without internet after a one-time 650 MB download (use Wi-Fi). Less accurate than Gemini. Uses about 600 MB of memory while captions run.</string>
 
     <string name="audio_source">Audio source</string>
     <string name="source_device">Device audio</string>
@@ -32,7 +32,7 @@
     <string name="voice_section">Spoken translation</string>
     <string name="voice_enabled">Speak the translation in my headphones</string>
     <string name="voice_hint_live">You hear Gemini\'s translated voice almost in real time. Tap the speaker button on the captions to mute it.</string>
-    <string name="voice_hint_tts">Your phone\'s text-to-speech voice reads each translated sentence. When it falls behind, it speaks faster, and skips the oldest sentences if that isn\'t enough.</string>
+    <string name="voice_hint_tts">Each sentence is read aloud as soon as it is translated. When the voice falls behind, it speaks faster, and skips the oldest sentences if that isn\'t enough.</string>
     <string name="natural_voice">Natural voice from Gemini</string>
     <string name="natural_voice_hint">Sounds more like a person than the phone\'s voice, which steps in when Gemini can\'t speak. It uses your Gemini key: free keys have a limit, and paid keys are charged for the speech.</string>
     <string name="natural_voice_unavailable">Gemini\'s voice isn\'t available right now, so the phone\'s voice takes over. %1$s</string>
@@ -41,11 +41,11 @@
     <string name="voice_choice_auto">Automatic</string>
     <string name="voice_choice_woman">Woman</string>
     <string name="voice_choice_man">Man</string>
-    <string name="voice_choice_hint">Automatic sounds like the person who is speaking.</string>
+    <string name="voice_choice_hint">Automatic follows the person who is speaking.</string>
     <string name="voice_hint_no_target">Choose a language to translate into first.</string>
     <string name="voice_checking">Looking for a %1$s voice…</string>
-    <string name="voice_ready">Voice ready (%1$s).</string>
-    <string name="voice_missing">The %1$s voice is not downloaded yet.</string>
+    <string name="voice_ready">The phone\'s voice is ready (%1$s).</string>
+    <string name="voice_missing">The phone\'s %1$s voice is not downloaded yet.</string>
     <string name="voice_none">This phone has no %1$s voice. Speech Services by Google provides one for free.</string>
     <string name="voice_install">Download voice</string>
     <string name="voice_get_google">Get voice</string>
@@ -85,6 +85,11 @@
     <string name="text_size">Caption text size</string>
     <string name="start">Start captions</string>
     <string name="stop">Stop captions</string>
+
+    <string name="tile_label">Live captions</string>
+    <string name="tile_add">Add a Quick Settings button</string>
+    <string name="tile_add_by_hand">Swipe down twice, tap the pencil, and drag \"Live captions\" to your buttons.</string>
+    <string name="tile_already_added">The \"Live captions\" button is already in Quick Settings.</string>
 
     <string name="status_idle">Ready. Models download on first use; the Offline engine then works without internet.</string>
     <string name="status_running">Captions are running. Switch to any app.</string>
@@ -164,6 +169,9 @@
     <string name="transcript_meta">%1$s\n%2$s</string>
     <string name="transcript_recording">Recording</string>
     <string name="transcript_lines_heading">Transcript</string>
+    <string name="transcript_tap_hint">Tap a line to hear it.</string>
+    <string name="transcript_hear">Hear it</string>
+    <string name="transcript_stop">Stop</string>
     <string name="transcript_no_lines">Nothing has been said yet.</string>
     <plurals name="transcript_line_count">
         <item quantity="one">%d line</item>

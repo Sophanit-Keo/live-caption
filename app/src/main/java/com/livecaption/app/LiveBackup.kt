@@ -67,6 +67,9 @@ class LiveBackup(
     /** Gemini has translated what was said before. */
     private var translatedUntil = Long.MIN_VALUE / 2
 
+    /** When Gemini has caught up with the sound that it got late. */
+    private var caughtUpAt = Long.MIN_VALUE / 2
+
     /** Since when Gemini could have the sound back. */
     private var readySince: Long? = null
     private var phone: Standby<SpeechToText>? = null
@@ -102,7 +105,8 @@ class LiveBackup(
 
     /** Gemini has just sent a piece of its translation. */
     fun geminiTranslated() {
-        translatedUntil = clock() - BEHIND_MS
+        val late = maxOf(0, caughtUpAt - clock())
+        translatedUntil = maxOf(translatedUntil, clock() - BEHIND_MS - late)
     }
 
     /**
@@ -204,6 +208,8 @@ class LiveBackup(
             ear = Ear.GEMINI
             keepMs = KEEP_MS
             sound.removeAll { it.samples.isEmpty() || it.at < clock() - KEEP_MS }
+            // It may well be faster than twice the speed of speech, but nobody promises that.
+            sound.firstOrNull()?.let { caughtUpAt = clock() + (clock() - it.at) }
             sound.forEach { toGemini(it.samples) }
         }
         listening?.cancel()

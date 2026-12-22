@@ -40,6 +40,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
@@ -97,6 +98,12 @@ class CaptionService : Service() {
 
     // Gemini Live engine.
     private var live: LiveTranslator? = null
+
+    /**
+     * Sound on its way to Gemini. After an outage many seconds of it come at once: neither the
+     * microphone nor the screen waits until it is sent.
+     */
+    private val toGemini = Channel<ShortArray>(Channel.UNLIMITED)
 
     /** The captions say that Gemini Live is being reconnected. */
     private var reconnecting = false
@@ -453,7 +460,7 @@ class CaptionService : Service() {
         )
         live = translator
         if (hasBackup) {
-            val b = LiveBackup(scope, clock, ::sendToGemini, { interpreterFor(language, t)?.speech }, liveBackupEvents)
+            val b = LiveBackup(scope, clock, { toGemini.trySend(it) }, { interpreterFor(language, t)?.speech }, liveBackupEvents)
             backup = b
             b.geminiLost(if (connection.value.exists) CONNECTING_MS else 0)
         } else {
@@ -469,6 +476,7 @@ class CaptionService : Service() {
                 translator.networkBack()
             }
         }
+        scope.launch { sendToGemini() }
         streamAudio(record)
     }
 
@@ -483,17 +491,19 @@ class CaptionService : Service() {
                 if (n == 0 || paused) continue
                 if (muteInput) samples.fill(0) else livePitch.feed(samples, n)
                 val sound = if (n == samples.size) samples else samples.copyOf(n)
-                backup?.feed(sound) ?: sendToGemini(sound)
+                backup?.feed(sound) ?: toGemini.trySend(sound)
             }
         } finally {
             runCatching { record.stop() }
         }
     }
 
-    private fun sendToGemini(samples: ShortArray) {
-        val bytes = ByteArray(samples.size * 2)
-        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(samples)
-        live?.sendAudio(bytes)
+    private suspend fun sendToGemini() = withContext(Dispatchers.Default) {
+        for (samples in toGemini) {
+            val bytes = ByteArray(samples.size * 2)
+            ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(samples)
+            live?.sendAudio(bytes)
+        }
     }
 
     /** Somebody listens: Gemini, or the phone instead of it. */
@@ -522,6 +532,7 @@ class CaptionService : Service() {
         override fun onReconnecting() {
             val b = backup ?: return showReconnecting()
             b.geminiLost(patienceMs)
+            while (toGemini.tryReceive().isSuccess) Unit // Not for the next connection: the backup has kept it.
             if (onPhone) return
             connecting = true
             updateIndicator()

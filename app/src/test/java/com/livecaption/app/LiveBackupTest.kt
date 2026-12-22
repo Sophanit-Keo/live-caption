@@ -211,6 +211,22 @@ class LiveBackupTest {
     }
 
     @Test
+    fun nothingIsLostIfItBreaksAgainWhileGeminiIsCatchingUp() = runTest {
+        val s = started()
+        advanceTimeBy(20_050)
+        s.backup.geminiTranslated()
+        advanceTimeBy(7_000) // A dead connection, noticed late.
+        s.backup.geminiLost()
+        advanceTimeBy(1_000)
+        s.backup.geminiReady() // It gets 11 seconds of sound at once…
+        advanceTimeBy(1_000)
+        s.backup.geminiTranslated() // …and begins with the oldest.
+        s.backup.geminiLost()
+        advanceTimeBy(10_000)
+        assertEquals((171..389).filterNot(s::isPause), s.phone.flatten())
+    }
+
+    @Test
     fun whatWasSentAfterTheReturnIsNotLostWhenItBreaksAgain() = runTest {
         val s = started()
         s.backup.geminiLost()

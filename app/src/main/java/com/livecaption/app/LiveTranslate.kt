@@ -67,10 +67,9 @@ class LiveTranslateSession(
 
     /** Sends 16-bit little-endian mono PCM at 16 kHz; audio sent before the session is ready is buffered briefly. */
     fun sendAudio(pcm: ByteArray) {
-        val message = JSONObject().put(
-            "realtimeInput",
-            JSONObject().put("audio", JSONObject().put("data", Base64.getEncoder().encodeToString(pcm)).put("mimeType", INPUT_MIME)),
-        ).toString()
+        // Put together by hand: a JSONObject checks each character, and there are 43,000 of them a second.
+        val data = Base64.getEncoder().encodeToString(pcm)
+        val message = """{"realtimeInput":{"audio":{"data":"$data","mimeType":"$INPUT_MIME"}}}"""
         synchronized(early) {
             if (!isReady) {
                 early.addLast(message)

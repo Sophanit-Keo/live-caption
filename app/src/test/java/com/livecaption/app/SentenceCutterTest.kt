@@ -55,7 +55,7 @@ class SentenceCutterTest {
 
     @Test
     fun loudnessIsTheRootMeanSquare() {
-        assertEquals(sqrt(12.5), CaptionService.loudness(shortArrayOf(3, -4, 0), 2), 1e-9)
-        assertEquals(0.0, CaptionService.loudness(ShortArray(5), 0), 0.0)
+        assertEquals(sqrt(12.5), loudness(shortArrayOf(3, -4, 0), 2), 1e-9)
+        assertEquals(0.0, loudness(ShortArray(5), 0), 0.0)
     }
 }

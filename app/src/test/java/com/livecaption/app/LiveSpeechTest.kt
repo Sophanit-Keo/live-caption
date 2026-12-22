@@ -113,7 +113,7 @@ class LiveSpeechTest {
 
     private object NoopListener : LiveTranslateSession.Listener {
         override fun onReady(session: LiveTranslateSession) = Unit
-        override fun onInputTranscript(session: LiveTranslateSession, text: String, interim: Boolean) = Unit
+        override fun onInputTranscript(session: LiveTranslateSession, text: String, interim: Boolean, language: String?) = Unit
         override fun onOutputTranscript(session: LiveTranslateSession, text: String) = Unit
         override fun onAudio(session: LiveTranslateSession, pcm: ByteArray, sampleRate: Int) = Unit
         override fun onTurnComplete(session: LiveTranslateSession) = Unit

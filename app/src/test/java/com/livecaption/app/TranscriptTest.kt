@@ -172,10 +172,10 @@ class TranscriptTest {
 
     @Test
     fun voiceprintsAreReadFromVoskResults() {
-        val (vector, frames) = CaptionService.parseVoiceprint("""{"text":"hi","spk":[0.5,-1.25,2],"spk_frames":321}""")
+        val (vector, frames) = parseVoiceprint("""{"text":"hi","spk":[0.5,-1.25,2],"spk_frames":321}""")
         assertEquals(listOf(0.5f, -1.25f, 2f), vector!!.toList())
         assertEquals(321, frames)
-        assertNull(CaptionService.parseVoiceprint("""{"text":"hi"}""").first)
+        assertNull(parseVoiceprint("""{"text":"hi"}""").first)
     }
 
     @Test

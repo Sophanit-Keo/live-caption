@@ -36,7 +36,9 @@ class LiveTranslateSession(
 
     interface Listener {
         fun onReady(session: LiveTranslateSession)
-        fun onInputTranscript(session: LiveTranslateSession, text: String, interim: Boolean)
+
+        /** [language] is the code of the language heard ("en", "pt-BR"), if Gemini gives it. */
+        fun onInputTranscript(session: LiveTranslateSession, text: String, interim: Boolean, language: String?)
         fun onOutputTranscript(session: LiveTranslateSession, text: String)
         fun onAudio(session: LiveTranslateSession, pcm: ByteArray, sampleRate: Int)
         fun onTurnComplete(session: LiveTranslateSession)
@@ -90,6 +92,11 @@ class LiveTranslateSession(
     fun close() {
         closedByUs = true
         socket?.close(1000, null)
+    }
+
+    /** The network is gone: ends the connection now, instead of when somebody notices that it is dead. */
+    fun abort() {
+        socket?.cancel()
     }
 
     fun setupMessage(): String {
@@ -150,11 +157,11 @@ class LiveTranslateSession(
                 listener.onAudio(this, Base64.getMimeDecoder().decode(data), parseSampleRate(inline.optString("mimeType")))
             }
         }
-        content.optJSONObject("interimInputTranscription")?.optString("text")?.let {
-            listener.onInputTranscript(this, it, interim = true)
+        content.optJSONObject("interimInputTranscription")?.let {
+            listener.onInputTranscript(this, it.optString("text"), interim = true, languageOf(it))
         }
-        content.optJSONObject("inputTranscription")?.optString("text")?.takeIf { it.isNotEmpty() }?.let {
-            listener.onInputTranscript(this, it, interim = false)
+        content.optJSONObject("inputTranscription")?.takeIf { it.optString("text").isNotEmpty() }?.let {
+            listener.onInputTranscript(this, it.optString("text"), interim = false, languageOf(it))
         }
         content.optJSONObject("outputTranscription")?.optString("text")?.takeIf { it.isNotEmpty() }?.let {
             listener.onOutputTranscript(this, it)
@@ -162,6 +169,8 @@ class LiveTranslateSession(
         if (content.optBoolean("interrupted")) listener.onInterrupted(this)
         if (content.optBoolean("turnComplete")) listener.onTurnComplete(this)
     }
+
+    private fun languageOf(transcription: JSONObject) = transcription.optString("languageCode").takeIf { it.isNotEmpty() }
 
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
         webSocket.close(1000, null)
@@ -224,27 +233,44 @@ class LiveTranslateSession(
 /**
  * Keeps a Gemini Live Translate session running for as long as captions are on: Google ends
  * each connection after an hour (announced by a GoAway message), so a new session is opened in
- * advance and audio switches over once it is ready. Dropped connections are retried, and speech
- * heard meanwhile is kept for the new one. A model this key can't use is replaced by the next.
+ * advance and audio switches over once it is ready. Dropped connections are retried until the
+ * internet is back, and speech heard meanwhile is kept for the new one. A model this key can't
+ * use is replaced by the next.
  * Every method and callback runs on [scope]'s thread, except [sendAudio].
  */
 class LiveTranslator(
     private val scope: CoroutineScope,
     private val sessionFactory: (LiveTranslateSession.Listener, LiveTranslateSession.Model) -> LiveTranslateSession,
     private val events: Events,
-    private val pauseClosesAfterMs: Long = PAUSE_CLOSES_AFTER_MS,
+    /** Captions can also start without Gemini: the first connection may take as long as it needs. */
+    private val canWait: Boolean = false,
+    private val timing: Timing = Timing(),
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
+    class Timing(
+        /** Google closes connections that are idle for two minutes; a pause closes them earlier. */
+        val pauseClosesAfterMs: Long = 60_000,
+        /** Connecting takes a second or two, but a dead network can swallow the attempt without a word. */
+        val connectWithinMs: Long = 15_000,
+        /** Pauses between tries; the last one is repeated. */
+        val retryDelaysMs: List<Long> = listOf(1_000, 2_000, 4_000, 8_000, 15_000),
+        /** See [retryLater]. */
+        val retryRefusedAfterMs: Long = 60_000,
+    )
+
     interface Events {
         fun onConnected()
         fun onReconnecting()
-        fun onInputTranscript(text: String, interim: Boolean)
+        fun onInputTranscript(text: String, interim: Boolean, language: String?)
         fun onOutputTranscript(text: String)
         fun onAudio(pcm: ByteArray, sampleRate: Int)
         fun onTurnComplete()
         fun onInterrupted()
 
-        /** The session cannot work (for example a wrong key or no quota); captions should stop. */
+        /**
+         * The session cannot work (for example a wrong key or no quota): captions should stop, or
+         * go on without Gemini and call [retryLater].
+         */
         fun onFatal(message: String)
     }
 
@@ -257,7 +283,10 @@ class LiveTranslator(
     private var unavailable: String? = null
     private var everReady = false
     private var readyAt = 0L
+
+    /** Connections that failed since the last good one, and how many of them Google refused. */
     private var failures = 0
+    private var refusals = 0
     private var stopped = false
     private var paused = false
 
@@ -284,7 +313,7 @@ class LiveTranslator(
         paused = true
         active?.endAudioStream()
         idleJob = scope.launch {
-            delay(pauseClosesAfterMs)
+            delay(timing.pauseClosesAfterMs)
             disconnect()
         }
     }
@@ -294,7 +323,29 @@ class LiveTranslator(
         paused = false
         idleJob?.cancel()
         if (active == null && !stopped) {
+            retryJob?.cancel()
             events.onReconnecting()
+            active = open()
+        }
+    }
+
+    /** The phone has lost its connection: whatever is open is dead. */
+    fun networkLost() = listOfNotNull(active, standby).forEach { it.abort() }
+
+    /** The phone has a connection again: there is no reason to wait for the next try. */
+    fun networkBack() {
+        if (retryJob?.isActive != true) return
+        retryJob?.cancel()
+        failures = 0
+        connect(active ?: create().also { active = it })
+    }
+
+    /** After [Events.onFatal]: captions go on without Gemini, which may accept the key again later (a quota). */
+    fun retryLater() {
+        models = LiveTranslateSession.MODELS
+        unavailable = null
+        retryJob = scope.launch {
+            delay(timing.retryRefusedAfterMs)
             active = open()
         }
     }
@@ -327,7 +378,15 @@ class LiveTranslator(
 
     private fun create(): LiveTranslateSession = sessionFactory(listener, models.first())
 
-    private fun open(): LiveTranslateSession = create().also { it.start() }
+    private fun open(): LiveTranslateSession = create().also(::connect)
+
+    private fun connect(session: LiveTranslateSession) {
+        session.start()
+        scope.launch {
+            delay(timing.connectWithinMs)
+            if (!session.isReady) session.abort()
+        }
+    }
 
     private fun handleReady(session: LiveTranslateSession) {
         if (session === standby) {
@@ -370,7 +429,7 @@ class LiveTranslator(
             standby = null
             return
         }
-        if (models.size > 1 && UNAVAILABLE.containsMatchIn(error)) {
+        if (models.size > 1 && !session.unreachable && UNAVAILABLE.containsMatchIn(error)) {
             if (unavailable == null) unavailable = error
             models = models.drop(1)
             if (everReady) events.onReconnecting()
@@ -382,17 +441,22 @@ class LiveTranslator(
             events.onFatal(unavailable ?: error)
             return
         }
-        if (wasReady && clock() - readyAt >= STABLE_AFTER_MS) failures = 0
+        if (wasReady && clock() - readyAt >= STABLE_AFTER_MS) {
+            failures = 0
+            refusals = 0
+        }
         failures++
-        if (failures > if (everReady) MAX_RETRIES else MAX_FIRST_RETRIES) {
+        if (!session.unreachable) refusals++
+        // Without internet there is nothing to do but wait; only a refusal can be final.
+        if (refusals > MAX_REFUSALS || (!everReady && !canWait && failures > MAX_FIRST_RETRIES)) {
             events.onFatal(unavailable ?: error)
             return
         }
         events.onReconnecting()
         val next = create().also { active = it } // Keeps what is said until it is connected.
         retryJob = scope.launch {
-            delay(minOf(MAX_RETRY_DELAY_MS, 1_000L shl (failures - 1)))
-            next.start()
+            delay(timing.retryDelaysMs.run { get(minOf(failures, size) - 1) })
+            connect(next)
         }
     }
 
@@ -402,8 +466,8 @@ class LiveTranslator(
 
     private val listener = object : LiveTranslateSession.Listener {
         override fun onReady(session: LiveTranslateSession) = post { handleReady(session) }
-        override fun onInputTranscript(session: LiveTranslateSession, text: String, interim: Boolean) =
-            post { if (isCurrent(session)) events.onInputTranscript(text, interim) }
+        override fun onInputTranscript(session: LiveTranslateSession, text: String, interim: Boolean, language: String?) =
+            post { if (isCurrent(session)) events.onInputTranscript(text, interim, language) }
         override fun onOutputTranscript(session: LiveTranslateSession, text: String) =
             post { if (isCurrent(session)) events.onOutputTranscript(text) }
         override fun onAudio(session: LiveTranslateSession, pcm: ByteArray, sampleRate: Int) =
@@ -423,16 +487,14 @@ class LiveTranslator(
     }
 
     companion object {
-        private const val MAX_RETRIES = 5
+        private const val MAX_REFUSALS = 5
 
         /** Without any connection so far, captions soon say what is wrong instead. */
         private const val MAX_FIRST_RETRIES = 2
-        private const val MAX_RETRY_DELAY_MS = 15_000L
         private const val RETIRE_AFTER_MS = 4_000L
 
         /** A connection that lasted this long was fine: the next failure is a new problem. */
         private const val STABLE_AFTER_MS = 20_000L
-        private const val PAUSE_CLOSES_AFTER_MS = 60_000L
 
         /** Refusals that concern only this model; quotas are counted per model too. */
         private val UNAVAILABLE = Regex("not found|not supported|not available|quota", RegexOption.IGNORE_CASE)

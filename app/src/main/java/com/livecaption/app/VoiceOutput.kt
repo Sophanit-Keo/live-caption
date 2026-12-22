@@ -17,9 +17,12 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
@@ -320,16 +323,13 @@ object PhoneVoices {
         fun label(pkg: String) = engines.firstOrNull { it.name == pkg }?.label ?: pkg
         var needsDownload: VoiceLookup.NeedsDownload? = null
 
-        fun check(tts: TextToSpeech, pkg: String): VoiceLookup? = when (tts.setLanguage(locale)) {
+        suspend fun check(tts: TextToSpeech, pkg: String): VoiceLookup? = when (setUp(tts, locale)) {
             TextToSpeech.LANG_MISSING_DATA -> {
                 if (needsDownload == null) needsDownload = VoiceLookup.NeedsDownload(pkg, label(pkg))
                 null
             }
             TextToSpeech.LANG_NOT_SUPPORTED -> null
-            else -> {
-                pickBestVoice(tts, locale)
-                VoiceLookup.Ready(tts, pkg, label(pkg))
-            }
+            else -> VoiceLookup.Ready(tts, pkg, label(pkg))
         }
 
         check(first, default)?.let { return it }
@@ -341,6 +341,20 @@ object PhoneVoices {
         }
         return needsDownload ?: VoiceLookup.Unsupported
     }
+
+    /**
+     * Sets the language and the best voice for it. An engine that has only just been started can
+     * take seconds to answer: the main thread doesn't wait for that, captions may be running.
+     */
+    private suspend fun setUp(tts: TextToSpeech, locale: Locale): Int =
+        try {
+            withContext(Dispatchers.IO) {
+                tts.setLanguage(locale).also { if (it >= TextToSpeech.LANG_AVAILABLE) pickBestVoice(tts, locale) }
+            }
+        } catch (e: CancellationException) {
+            tts.shutdown() // Nobody is waiting for it any more.
+            throw e
+        }
 
     /**
      * Prefers a voice that is installed on the phone (no network delay before each
@@ -549,7 +563,7 @@ class PcmPlayer(
     private fun isQuiet(pcm: ByteArray): Boolean {
         val samples = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
         val piece = ShortArray(samples.remaining()).also { samples.get(it) }
-        return CaptionService.loudness(piece, piece.size) < QUIET_LEVEL
+        return loudness(piece, piece.size) < QUIET_LEVEL
     }
 
     private fun doFlush() {

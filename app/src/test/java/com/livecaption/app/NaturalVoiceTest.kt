@@ -72,9 +72,14 @@ class NaturalVoiceTest {
         repeat(ms / 500) { onAudio(ByteArray(500 * 48)) }
     }
 
-    private fun TestScope.voice(log: Log, source: SpeechSource, onUnavailable: (Exception) -> Unit = {}): NaturalVoice {
+    private fun TestScope.voice(
+        log: Log,
+        source: SpeechSource,
+        online: () -> Boolean = { true },
+        onUnavailable: (Exception) -> Unit = {},
+    ): NaturalVoice {
         val phone = FakePhone(this, log)
-        return NaturalVoice(backgroundScope, source, FakePlayer(this, log), { currentTime }, { phone }, onUnavailable)
+        return NaturalVoice(backgroundScope, source, FakePlayer(this, log), { currentTime }, { phone }, online, onUnavailable)
     }
 
     @Test
@@ -163,6 +168,23 @@ class NaturalVoiceTest {
         advanceTimeBy(6_000)
         voice.speak("two")
         advanceTimeBy(6_000)
+        assertEquals(1, log.matching("asks: two").size)
+        assertEquals(1, log.matching("phone").size)
+    }
+
+    @Test
+    fun withoutInternetThePhoneSpeaksAtOnce() = runTest {
+        val log = Log(this)
+        var online = false
+        val voice = voice(log, speech(log), online = { online })
+        voice.speak("one")
+        runCurrent()
+        assertEquals(listOf("0 phone: one"), log.events)
+        advanceTimeBy(5_000)
+        // Gemini speaks again from the first sentence after the connection is back.
+        online = true
+        voice.speak("two")
+        advanceTimeBy(5_000)
         assertEquals(1, log.matching("asks: two").size)
         assertEquals(1, log.matching("phone").size)
     }

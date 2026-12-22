@@ -1,5 +1,10 @@
 package com.livecaption.app
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
 /** Learns how long a voice needs for a text from the sentences it has spoken. */
 class SpeakingTime {
     private var msPerUnit = 70.0
@@ -74,6 +79,35 @@ class SpeechQueue<T>(private val durationMs: (T) -> Long) {
         private const val FULL_SPEED_AT_MS = 4_000L
         private const val LIMIT_MS = 12_000L
         private const val KEEP_MS = 8_000L
+    }
+}
+
+/**
+ * Keeps two voices from talking at the same time: what one has to say waits until the other is
+ * done. Everything is said in the order in which it came. Call from [scope]'s single thread.
+ */
+class TurnTaking(private val scope: CoroutineScope) {
+    private class Turn(val isQuiet: () -> Boolean, val speak: () -> Unit)
+
+    private val waiting = ArrayDeque<Turn>()
+    private var job: Job? = null
+
+    /** Runs [speak] as soon as the other voice [isQuiet]. */
+    fun speak(isQuiet: () -> Boolean, speak: () -> Unit) {
+        if (waiting.isEmpty() && isQuiet()) return speak()
+        waiting.addLast(Turn(isQuiet, speak))
+        if (job?.isActive == true) return
+        job = scope.launch {
+            while (waiting.isNotEmpty()) {
+                if (waiting.first().isQuiet()) waiting.removeFirst().speak() else delay(POLL_MS)
+            }
+        }
+    }
+
+    fun clear() = waiting.clear()
+
+    private companion object {
+        const val POLL_MS = 50L
     }
 }
 

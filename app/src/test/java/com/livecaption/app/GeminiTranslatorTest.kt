@@ -5,6 +5,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.Protocol
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
@@ -15,9 +16,15 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.io.InterruptedIOException
+import java.net.ServerSocket
+import java.net.Socket
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
 class GeminiTranslatorTest {
 
@@ -69,6 +76,68 @@ class GeminiTranslatorTest {
         val config = body.getJSONObject("generationConfig")
         assertFalse(config.has("temperature"))
         assertFalse(config.has("thinkingConfig")) // Flash-Lite already thinks minimally.
+    }
+
+    /** Carries everything to the server at [port], until it is [cut]: from then on open connections swallow everything. */
+    private class Cable(private val port: Int) {
+        private val socket = ServerSocket(0)
+        private val cuts = AtomicInteger()
+        val address = "http://127.0.0.1:${socket.localPort}"
+
+        fun cut() = cuts.incrementAndGet()
+
+        fun lay() = thread(isDaemon = true) {
+            while (true) {
+                val app = socket.accept()
+                val server = Socket("127.0.0.1", port)
+                carry(app, server)
+                carry(server, app)
+            }
+        }
+
+        private fun carry(from: Socket, to: Socket) {
+            val cutsBefore = cuts.get()
+            thread(isDaemon = true) {
+                val buffer = ByteArray(8192)
+                runCatching {
+                    while (true) {
+                        val n = from.getInputStream().read(buffer)
+                        if (n < 0) break
+                        if (cuts.get() == cutsBefore) to.getOutputStream().write(buffer, 0, n)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun deadConnectionIsReplacedAfterTheFirstTimeout() = runBlocking {
+        val normal = Gemini.http
+        try {
+            // Like Google's servers, with one connection for everything.
+            Gemini.http = normal.newBuilder().protocols(listOf(Protocol.H2_PRIOR_KNOWLEDGE)).build()
+            server.shutdown()
+            server = MockWebServer().apply {
+                protocols = listOf(Protocol.H2_PRIOR_KNOWLEDGE)
+                start()
+            }
+            repeat(4) { server.enqueue(reply("ok")) }
+            val cable = Cable(server.port).apply { lay() }
+            suspend fun ask() = Gemini.generate(cable.address, "my-key", GeminiTranslator.MODELS[0], "{}", timeoutMs = 700)
+
+            assertEquals("ok", ask())
+            cable.cut()
+            try {
+                ask()
+                fail("the connection is dead")
+            } catch (e: InterruptedIOException) {
+                // Nobody told the app that it is.
+            }
+            assertEquals("ok", ask())
+            assertEquals("ok", ask())
+        } finally {
+            Gemini.http = normal
+        }
     }
 
     @Test

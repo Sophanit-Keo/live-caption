@@ -111,6 +111,8 @@ class NaturalVoice(
     private val clock: () -> Long,
     /** The phone's own voice, if there is one. */
     private val phone: () -> TranslationVoice?,
+    /** Whether there is any point in asking Gemini. */
+    private val online: () -> Boolean = { true },
     /** Gemini doesn't speak for now; called the first time. */
     private val onUnavailable: (Exception) -> Unit = {},
 ) : TranslationVoice {
@@ -183,7 +185,7 @@ class NaturalVoice(
 
     private fun CoroutineScope.prepare(sentence: Sentence): Prepared {
         val audio = Channel<ByteArray>(Channel.UNLIMITED)
-        if (clock() < restingUntil) {
+        if (clock() < restingUntil || !online()) {
             audio.close()
             return Prepared(sentence, audio, null)
         }

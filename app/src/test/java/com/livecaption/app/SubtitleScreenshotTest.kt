@@ -161,12 +161,41 @@ class SubtitleScreenshotTest {
     }
 
     @Test
+    fun phoneTranslatesWithoutInternet() {
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (16 * density).toInt()
+            setPadding(pad, pad, pad, pad)
+        }
+        for ((style, state) in listOf(
+            SubtitleStyle.BOX to CaptionIndicator.LISTENING,
+            SubtitleStyle.OUTLINE to CaptionIndicator.SPEAKING,
+            SubtitleStyle.CONTRAST to CaptionIndicator.PAUSED,
+        )) {
+            val view = SubtitleView(context).apply {
+                apply(SubtitleAppearance(style = style, lines = 2))
+                setCaption(
+                    SentenceSnapshot.of(emptyList(), "អ៊ីនធឺណិតដាច់ ប៉ុន្តែការបកប្រែនៅតែបន្ត។"),
+                    SentenceSnapshot.of(emptyList(), "The internet is down, but the translation goes on."),
+                )
+                setIndicator(state, offline = true)
+            }
+            column.addView(
+                view,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { bottomMargin = (20 * density).toInt() },
+            )
+        }
+        save(column, "offline-sign.png", backdrop = true)
+    }
+
+    @Test
     fun overlayWithControls() {
         val prefs = Prefs(context)
         val overlay = CaptionOverlay(context, prefs, NoActions)
         overlay.show()
         overlay.setVoiceButton(VoiceButton.ON)
-        overlay.setIndicator(CaptionIndicator.SPEAKING)
+        overlay.setIndicator(CaptionIndicator.SPEAKING, offline = false)
         overlay.setCaption(
             SentenceSnapshot.of(listOf("សួស្តីអ្នកទាំងអស់គ្នា។"), "តើថ្ងៃនេះអ្នកសុខសប្បាយជាទេ?"),
             SentenceSnapshot.of(listOf("Hello everyone."), "How are you today?"),
@@ -199,6 +228,25 @@ class SubtitleScreenshotTest {
             naturalVoice = true
         }
         render("settings-gemini.png")
+    }
+
+    @Test
+    fun offlineBackupSettings() {
+        Prefs(context).apply {
+            engine = TranslationEngine.LIVE
+            targetTag = TargetLanguage.KHMER
+        }
+        val states = listOf(DownloadStatus.Idle, DownloadStatus.Running("English (US) → Khmer", 37))
+        for ((state, name) in states zip listOf("offline-backup.png", "offline-backup-download.png")) {
+            DownloadService.status.value = state
+            val activity = Robolectric.buildActivity(MainActivity::class.java).setup().get()
+            val block = activity.findViewById<View>(R.id.backupSettings)
+            block.setBackgroundColor(Color.WHITE)
+            val pad = (24 * density).toInt()
+            block.setPadding(pad, pad / 2, pad, pad / 2)
+            save(block, name, backdrop = false)
+        }
+        DownloadService.status.value = DownloadStatus.Idle
     }
 
     @Test

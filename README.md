@@ -14,6 +14,7 @@ Pick one under **Translation engine**:
 | Target languages | ~59 + Khmer | ~59 + Khmer + Live languages | 78 (Khmer included) |
 | Voice in headphones | Phone's text-to-speech voice | Phone's voice, or Gemini's natural voice if you turn it on | Gemini's natural voice, close to real time |
 | Needs | One-time model downloads | Internet + Gemini API key | Internet + Gemini API key |
+| Without internet | Works | The phone goes on by itself, once it has the models | The phone goes on by itself, once it has the models |
 | What leaves the phone | Nothing | Caption text | The audio |
 
 ```
@@ -32,6 +33,41 @@ the Gemini engine's natural voice about $0.50 per hour of speech, $1 from Januar
 | Helping Gemini translate | Choosing its voice |
 | --- | --- |
 | ![Gemini settings: topic, tone and your own words](docs/screenshots/gemini-settings.png) | ![Gemini's natural voice](docs/screenshots/gemini-voice.png) |
+
+## When the internet drops
+
+The Gemini engines need the internet. When it drops, the phone goes on listening and translating
+by itself, with the models of the Offline engine, and Gemini takes over again as soon as it can be
+reached. The same happens when your Gemini key has used up its limit.
+
+| Getting ready | While the phone translates |
+| --- | --- |
+| ![Keep translating without internet: settings](docs/screenshots/offline-backup.png) | ![A crossed-out cloud in the subtitles](docs/screenshots/offline-sign.png) |
+
+**Do this once**: pick the language to translate into, then tap **Download** under **Keep
+translating without internet** (on Wi-Fi). Khmer takes about 690 MB, other languages usually 60 to
+120 MB. The download goes on while you use other apps, and continues where it stopped if it is cut
+off. Without these models, captions wait for Gemini.
+
+| | Gemini | Gemini Live |
+| --- | --- | --- |
+| The phone takes over | 2 s after Android loses its connection, when an answer takes longer than 4 s, or when the key's limit is used up | 2 s after the connection is lost, or when the key's limit is used up |
+| What was being said | The phone translates the sentence that Gemini didn't | The phone first listens again to what Gemini hasn't translated yet (it keeps the last 15 s) |
+| Gemini is asked again | As soon as Android finds a working connection; otherwise after 5, 10, 20 and then every 40 s | The same way, after 1, 2, 4, 8 and then every 15 s |
+| Gemini takes over | With the next sentence | After the sentence that the phone is listening to, within 5 s |
+
+- **What you see**: a crossed-out cloud replaces the status dot, and the notification says that the
+  phone translates. The reason is shown once, as a short message.
+- **What you hear**: the phone's voice reads the translations, if you have turned the voice on and
+  the phone has one for the language.
+- **The first sentence takes longer**, because the models are only loaded when they are needed
+  (Khmer takes 0.6 GB of memory). They are freed five minutes after Gemini is back.
+- **Dead connections**: sometimes the phone shows a network, but nothing gets through. Gemini Live's
+  connection is tested every 5 s, so that is noticed after 5 to 10 s, which the 15 s of sound cover.
+- **The spoken language**: Gemini Live recognizes it by itself, but the phone has to know it. Pick
+  it under **Without internet, listen for**. If you have downloaded several, the phone listens for
+  the one that Gemini heard last.
+- **Starting without internet** works too.
 
 ## Subtitles
 
@@ -69,7 +105,8 @@ Tap the floating subtitles for a toolbar; it hides again after a few seconds:
 - **Dimmed words:** words that may still change (speech still being recognised) are drawn
   dimmer.
 - **Status dot:** grey when listening, pulsing green when the translation is being spoken,
-  amber when connecting, dark when paused.
+  amber when connecting, dark when paused. A crossed-out cloud in the same colours means that the
+  phone translates because Gemini can't be reached.
 - **Notification:** has Pause/Resume, Unlock (when locked) and Stop.
 
 In settings, the **Subtitles** section has a live preview with style, text size, background,
@@ -223,10 +260,11 @@ button (it plays Gemini's voice when that is on). Speech Services by Google incl
 - **Model**: Gemini uses `gemini-3.5-flash-lite` (low latency, tuned for translation). When it is
   out of quota or overloaded, `gemini-flash-latest` steps in, whose quota is counted
   separately; it also replaces the first model for keys that can't use that one.
-- **No dropped sentences**: a request that fails or takes longer than 10 s is sent again, up to
-  three times. If sentences pile up, or Google's rate limit is hit, they are merged and
-  translated together after the pause. What is said while the phone is too busy to listen waits
-  up to 5 s to be recognized.
+- **No dropped sentences**: when Gemini fails or is slow, the phone translates the sentence if it
+  has the [models](#when-the-internet-drops). Otherwise a request that fails or takes longer than
+  10 s is sent again, up to three times, and if sentences pile up, or Google's rate limit is hit,
+  they are merged and translated together after the pause. What is said while the phone is too
+  busy to listen waits up to 5 s to be recognized.
 - **Sentence clean-up**: finished sentences get a capital letter and end punctuation before
   translation.
 - **Chinese and Japanese**: the word spaces that speech recognition inserts are removed.
@@ -275,7 +313,8 @@ real voiceprints when `SPEAKERS_DATA` points at a file of exported voiceprints
 
 ## Use
 
-1. Pick the engine, the language to translate to, and the audio source.
+1. Pick the engine, the language to translate to, and the audio source. With a Gemini engine, tap
+   **Download** once if captions should [go on without internet](#when-the-internet-drops).
 2. Tap **Start captions** and grant: microphone/audio recording, "Display over other apps",
    and (for device audio) the screen-capture prompt.
 3. Switch to any app. Drag the caption box up or down; tap ✕ or the notification to stop.
@@ -321,6 +360,10 @@ The settings screen shows the right command under **Audio source**; tap it to co
 - **Gemini Live connections** last up to an hour (`gemini-4-live-translate`). The app opens the
   next one before the old one ends. Keys that can't use that model get the older
   `gemini-3.5-live-translate-preview`.
+- **Without internet** translations are as good as the Offline engine's, not Gemini's. In Gemini
+  Live, the phone knows only the 25 spoken languages of the Offline engine, so it can't take over
+  for others (Khmer speech, for example). A download that ends while captions run counts from the
+  next start of captions.
 - **Offline Khmer** needs a 650 MB download and is less accurate than Gemini.
   NLLB-200 is licensed CC-BY-NC 4.0 (non-commercial use only).
 
@@ -342,7 +385,12 @@ The settings screen shows the right command under **Audio source**; tap it to co
 | `TranslationPipeline` | What to translate when: drafts, merging, context, trying again, rate limits |
 | `TranslationStyle` | Topic, tone and the user's own words, as instructions for Gemini |
 | `TextTranslator` | ML Kit, Gemini and offline-Khmer translators |
+| `SpeechToText` | Vosk speech recognition: captured sound → words and who said them |
 | `LiveTranslate` | Gemini Live Translate WebSocket session and reconnecting manager |
+| `BackupTranslator` | Gemini engine without internet: the phone translates until Gemini answers again |
+| `LiveBackup` | Gemini Live without internet: who gets the sound, and what the phone still has to hear |
+| `Connection` | Whether the phone has a working connection, and when it switches to another network |
+| `OfflineModels`, `DownloadService` | Which models the phone needs to translate by itself, and their download |
 | `VoiceOutput` | Text-to-speech voice, PCM player, ducking, headphone detection |
 | `NaturalVoice` | Gemini's speech model for finished sentences, with the phone's voice as backup |
 | `SpeechQueue` | Which sentences to speak and how fast (`PlaybackPacing` and `PauseSkipper` for Gemini Live) |

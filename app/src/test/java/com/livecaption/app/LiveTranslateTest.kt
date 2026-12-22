@@ -91,8 +91,8 @@ class LiveTranslateTest {
             log.add("ready")
         }
 
-        override fun onInputTranscript(session: LiveTranslateSession, text: String, interim: Boolean) {
-            log.add(if (interim) "interim:$text" else "input:$text")
+        override fun onInputTranscript(session: LiveTranslateSession, text: String, interim: Boolean, language: String?) {
+            log.add((if (interim) "interim" else "input") + (language?.let { "($it)" } ?: "") + ":$text")
         }
 
         override fun onOutputTranscript(session: LiveTranslateSession, text: String) {
@@ -162,7 +162,7 @@ class LiveTranslateTest {
         gemini.send("""{"serverContent":{"interimInputTranscription":{"text":"Hello wor"}}}""")
         assertEquals("interim:Hello wor", events.next())
         gemini.send("""{"serverContent":{"inputTranscription":{"text":"Hello world","languageCode":"en"}}}""")
-        assertEquals("input:Hello world", events.next())
+        assertEquals("input(en):Hello world", events.next())
         gemini.send("""{"serverContent":{"outputTranscription":{"text":"សួស្តីពិភពលោក"}}}""")
         assertEquals("output:សួស្តីពិភពលោក", events.next())
         gemini.send("""{"serverContent":{"interrupted":true}}""")
@@ -201,7 +201,7 @@ class LiveTranslateTest {
             log.add("reconnecting")
         }
 
-        override fun onInputTranscript(text: String, interim: Boolean) {
+        override fun onInputTranscript(text: String, interim: Boolean, language: String?) {
             log.add("input:$text")
         }
 
@@ -225,12 +225,22 @@ class LiveTranslateTest {
     /** The voice asked for by sessions of [manager]. */
     @Volatile private var voiceName: String? = null
 
-    private fun manager(events: ManagerEvents, pauseClosesAfterMs: Long = 60_000) = LiveTranslator(
+    private fun manager(
+        events: ManagerEvents,
+        timing: LiveTranslator.Timing = LiveTranslator.Timing(),
+        canWait: Boolean = false,
+    ) = LiveTranslator(
         scope,
         { listener, model -> LiveTranslateSession(client, url, "km", listener, null, model, voiceName) },
         events,
-        pauseClosesAfterMs,
+        canWait,
+        timing,
     )
+
+    /** Runs [block] where the manager wants to be called. */
+    private fun onScope(block: () -> Unit) {
+        scope.launch { block() }.asCompletableFuture().get(5, TimeUnit.SECONDS)
+    }
 
     /** The model and voice in a setup message. */
     private fun FakeGemini.setup(): Pair<String, String?> {
@@ -333,7 +343,7 @@ class LiveTranslateTest {
         val first = connection()
         val second = connection()
         val events = ManagerEvents()
-        val live = manager(events, pauseClosesAfterMs = 300)
+        val live = manager(events, LiveTranslator.Timing(pauseClosesAfterMs = 300))
         live.start()
         first.next()
         first.ready()
@@ -366,7 +376,7 @@ class LiveTranslateTest {
         val second = connection()
         val third = connection()
         val events = ManagerEvents()
-        val live = manager(events, pauseClosesAfterMs = 60_000)
+        val live = manager(events)
         live.start()
         assertEquals(null, first.setup().second)
         voiceName = "Charon"
@@ -451,6 +461,123 @@ class LiveTranslateTest {
         second.next() // reconnected after the first back-off second
         second.send("""{"setupComplete":{}}""")
         assertEquals("connected", events.next())
+        live.stop()
+    }
+
+    @Test
+    fun lostNetworkIsNoticedAtOnceAndLeftAsSoonAsItIsBack() {
+        val first = connection()
+        val events = ManagerEvents()
+        val live = manager(events, LiveTranslator.Timing(retryDelaysMs = listOf(60_000)))
+        live.start()
+        first.next()
+        first.ready()
+        assertEquals("connected", events.next())
+        onScope { live.networkLost() } // The server hasn't said anything.
+        assertEquals("reconnecting", events.next())
+
+        val second = connection()
+        onScope { live.networkBack() } // Doesn't wait for the next try, a minute later.
+        second.next()
+        second.ready()
+        assertEquals("connected", events.next())
+        onScope { live.networkBack() } // Nothing to do.
+        live.sendAudio(chunk(1))
+        assertEquals(1, second.nextChunkId())
+        live.stop()
+    }
+
+    @Test
+    fun anUnreachableServerIsTriedForAsLongAsItTakes() {
+        val first = connection()
+        repeat(12) { server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)) }
+        val back = connection()
+        val events = ManagerEvents()
+        val live = manager(events, LiveTranslator.Timing(retryDelaysMs = listOf(1, 5)))
+        live.start()
+        first.next()
+        first.ready()
+        assertEquals("connected", events.next())
+        onScope { live.networkLost() }
+        repeat(13) { assertEquals("reconnecting", events.next()) }
+        back.next()
+        back.ready()
+        assertEquals("connected", events.next())
+        live.stop()
+    }
+
+    @Test
+    fun aConnectionThatNeverGetsReadyIsGivenUp() {
+        val silent = connection() // Accepts the connection, but never answers.
+        val second = connection()
+        val events = ManagerEvents()
+        val live = manager(events, LiveTranslator.Timing(connectWithinMs = 300, retryDelaysMs = listOf(1)))
+        live.start()
+        silent.next()
+        assertEquals("reconnecting", events.next())
+        second.next()
+        second.ready()
+        assertEquals("connected", events.next())
+        assertNull("a ready one is left alone", events.log.poll(600, TimeUnit.MILLISECONDS))
+        live.stop()
+    }
+
+    @Test
+    fun withoutGeminiAtTheStartCaptionsCanWaitForIt() {
+        repeat(6) { server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)) }
+        val refusing = connection()
+        val accepting = connection()
+        val events = ManagerEvents()
+        val timing = LiveTranslator.Timing(retryDelaysMs = listOf(1), retryRefusedAfterMs = 200)
+        val live = manager(events, timing, canWait = true)
+        live.start()
+        repeat(6) { assertEquals("reconnecting", events.next()) }
+        refusing.next()
+        refusing.socket!!.close(1011, "You exceeded your current quota.")
+        // Out of quota with the best model; the next one is refused too.
+        accepting.next()
+        accepting.socket!!.close(1008, "Something about an old model.")
+        assertEquals("fatal:You exceeded your current quota.", events.next())
+
+        val later = connection()
+        onScope { live.retryLater() }
+        assertEquals("gemini-4-live-translate", later.setup().first) // The best one again.
+        later.ready()
+        assertEquals("connected", events.next())
+        live.stop()
+    }
+
+    @Test
+    fun aPauseAfterARefusalOpensOnlyOneConnection() {
+        val first = connection()
+        val events = ManagerEvents()
+        val live = manager(events, LiveTranslator.Timing(retryDelaysMs = listOf(1), retryRefusedAfterMs = 500))
+        live.start()
+        first.next()
+        first.ready()
+        assertEquals("connected", events.next())
+        val refusing = List(5) { connection() }
+        first.socket!!.close(1008, "Not now.")
+        refusing.forEach {
+            assertEquals("reconnecting", events.next())
+            it.next()
+            it.socket!!.close(1008, "Not now.")
+        }
+        assertEquals("fatal:Not now.", events.next())
+
+        val later = connection()
+        onScope {
+            live.retryLater()
+            live.pause()
+            live.resume()
+        }
+        assertEquals("reconnecting", events.next())
+        later.next()
+        later.ready()
+        assertEquals("connected", events.next())
+        val before = server.requestCount
+        assertNull(events.log.poll(1_000, TimeUnit.MILLISECONDS))
+        assertEquals(before, server.requestCount)
         live.stop()
     }
 

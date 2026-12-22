@@ -25,6 +25,9 @@ object CaptionState {
      */
     val readingAloud = MutableStateFlow(false)
 
+    /** The spoken languages that the running captions can go on translating when Gemini can't be reached. */
+    var offlineLanguages = emptyList<SpeechLanguage>()
+
     /** Id of the transcript being recorded right now, if any. */
     val currentTranscript = MutableStateFlow<String?>(null)
 

@@ -3,6 +3,7 @@ package com.livecaption.app
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -46,11 +47,19 @@ object Gemini {
      * Shared by everything that talks to Gemini, so that requests reuse one open connection:
      * opening one takes several round trips to Google, which every caption used to wait for.
      */
-    val http: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.SECONDS) // Each request sets its own time limit.
-            .build()
+    @Volatile var http: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.SECONDS) // Each request sets its own time limit.
+        .build()
+        internal set
+
+    /**
+     * The next request opens a new connection. The old one can be dead after an outage, or when
+     * the phone has switched to another network, without anybody noticing: OkHttp then goes on
+     * using it, and one request after the other times out.
+     */
+    fun reconnect() {
+        http = http.newBuilder().connectionPool(ConnectionPool()).build() // The old ones close after a while.
     }
 
     /**
@@ -149,13 +158,16 @@ object Gemini {
  */
 suspend fun <T> Call.await(read: (Response) -> T): T = suspendCancellableCoroutine { continuation ->
     continuation.invokeOnCancellation { cancel() }
+    fun fail(e: Throwable) {
+        val answered = e is GeminiException || e is RateLimitedException
+        if (e is IOException && !answered && !continuation.isCancelled) Gemini.reconnect()
+        continuation.resumeWithException(e)
+    }
     enqueue(object : Callback {
-        override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+        override fun onFailure(call: Call, e: IOException) = fail(e)
 
-        override fun onResponse(call: Call, response: Response) {
-            val result = runCatching { response.use(read) }
-            result.fold({ continuation.resume(it) }, { continuation.resumeWithException(it) })
-        }
+        override fun onResponse(call: Call, response: Response) =
+            runCatching { response.use(read) }.fold({ continuation.resume(it) }, ::fail)
     })
 }
 

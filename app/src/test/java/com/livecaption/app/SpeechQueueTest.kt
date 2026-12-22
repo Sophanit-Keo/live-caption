@@ -1,5 +1,9 @@
 package com.livecaption.app
 
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -95,6 +99,40 @@ class SpeechQueueTest {
         assertTrue(skips.first())
         assertEquals(15_100 - 1_500, 40L * skips.count { it }, 40)
         assertFalse(skips.last())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun voicesTakeTurns() = runTest {
+        val said = mutableListOf<String>()
+        var phoneUntil = 0L
+        var geminiUntil = 0L
+        val turns = TurnTaking(backgroundScope)
+        fun phone(text: String, ms: Long) = turns.speak({ currentTime >= geminiUntil }) {
+            phoneUntil = maxOf(phoneUntil, currentTime) + ms
+            said += "$currentTime phone: $text"
+        }
+        fun gemini(text: String, ms: Long) = turns.speak({ currentTime >= phoneUntil }) {
+            geminiUntil = maxOf(geminiUntil, currentTime) + ms
+            said += "$currentTime gemini: $text"
+        }
+        // One voice may line up as much as it wants, and the other one waits for its end.
+        gemini("a", 1_000)
+        gemini("b", 1_000)
+        phone("c", 500)
+        phone("d", 500)
+        gemini("e", 1_000)
+        assertEquals(listOf("0 gemini: a", "0 gemini: b"), said)
+        advanceTimeBy(10_000)
+        assertEquals(listOf("2000 phone: c", "2000 phone: d", "3000 gemini: e"), said.drop(2))
+
+        // What waits can be dropped, and later speech isn't held up by it.
+        phone("f", 1_000)
+        gemini("g", 1_000)
+        turns.clear()
+        advanceTimeBy(5_000)
+        gemini("h", 1_000)
+        assertEquals(listOf("10000 phone: f", "15000 gemini: h"), said.drop(5))
     }
 
     private fun assertEquals(expected: Long, actual: Long, delta: Long) =

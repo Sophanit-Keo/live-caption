@@ -41,6 +41,11 @@ class Prefs(context: Context) {
         get() = sp.getString("cloudApiKey", "") ?: ""
         set(v) = sp.edit { putString("cloudApiKey", v) }
 
+    /** The phone translates while Gemini can't be reached, if it has the models for that (Gemini engines). */
+    var offlineBackup: Boolean
+        get() = sp.getBoolean("offlineBackup", true)
+        set(v) = sp.edit { putBoolean("offlineBackup", v) }
+
     var useMicrophone: Boolean
         get() = sp.getBoolean("useMicrophone", false)
         set(v) = sp.edit { putBoolean("useMicrophone", v) }

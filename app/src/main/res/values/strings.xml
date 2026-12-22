@@ -7,8 +7,8 @@
     <string name="engine_gemini">Gemini</string>
     <string name="engine_live">Gemini Live</string>
     <string name="engine_hint_offline">Free and private: speech recognition and translation run on the phone. Basic translation quality.</string>
-    <string name="engine_hint_gemini">Better translations from Google Gemini that use the previous sentences as context. Speech is recognised on the phone; only the caption text is sent to Google. Needs internet.</string>
-    <string name="engine_hint_live">Real-time voice translation by Gemini Live Translate: it listens to the audio itself, detects the spoken language, and speaks the translation in a natural voice. The audio is sent to Google. Needs internet.</string>
+    <string name="engine_hint_gemini">Better translations from Google Gemini that use the previous sentences as context. Speech is recognised on the phone; only the caption text is sent to Google. Needs internet; for many languages this phone can go on without it (see below).</string>
+    <string name="engine_hint_live">Real-time voice translation by Gemini Live Translate: it listens to the audio itself, detects the spoken language, and speaks the translation in a natural voice. The audio is sent to Google. Needs internet; for many languages this phone can go on without it (see below).</string>
     <string name="api_key">Gemini API key</string>
     <string name="api_key_hint">Create a free key at aistudio.google.com/apikey. Free keys have per-minute and per-day limits.</string>
 
@@ -17,6 +17,23 @@
     <string name="translate_to">Translate to</string>
     <string name="no_translation">No translation (captions only)</string>
     <string name="khmer_offline_hint">Works without internet after a one-time 650 MB download (use Wi-Fi). Less accurate than Gemini. Uses about 600 MB of memory while captions run.</string>
+
+    <string name="offline_backup">Keep translating without internet</string>
+    <string name="offline_backup_hint">When Gemini can\'t be reached, this phone translates by itself until it is back. That is less accurate, but the captions don\'t stop.</string>
+    <string name="offline_backup_language">Without internet, listen for</string>
+    <string name="offline_backup_language_hint">Gemini recognizes the language by itself, but this phone has to know it. If you download several, it uses the one Gemini heard last.</string>
+    <string name="offline_backup_ready">Ready: this phone can translate from %1$s to %2$s by itself.</string>
+    <string name="offline_backup_restart">Ready. Stop the captions and start them again to use it.</string>
+    <string name="offline_backup_needs_download">Needs a one-time download of about %1$d MB. Use Wi-Fi.</string>
+    <string name="offline_backup_same_language">You translate into this language. Choose the one that is spoken.</string>
+    <string name="offline_backup_impossible">Without internet, this phone can\'t translate into %1$s.</string>
+    <string name="download">Download</string>
+    <string name="cancel">Cancel</string>
+    <string name="download_channel">Downloads</string>
+    <string name="download_title">Getting ready to translate without internet</string>
+    <string name="download_progress">Downloading %1$s: %2$d%%</string>
+    <string name="download_failed">The download stopped: %1$s</string>
+    <string name="no_connection">No internet connection</string>
 
     <string name="audio_source">Audio source</string>
     <string name="source_device">Device audio</string>
@@ -119,9 +136,17 @@
     <string name="voice_unsupported">This phone has no %1$s voice, so translations are shown but not spoken.</string>
     <string name="voice_connect_headphones">Connect headphones to hear the translation.</string>
 
+    <string name="backup_no_connection">Gemini can\'t be reached, so this phone translates until it is back.</string>
+    <string name="backup_not_downloaded">Gemini can\'t be reached. This phone can go on without it after a download: see "Keep translating without internet" in Live Caption.</string>
+    <string name="backup_limit_reached">Your Gemini key has reached its limit for now, so this phone translates until it may go on.</string>
+    <string name="backup_gemini_refuses">This phone goes on translating without Gemini: %1$s</string>
+    <string name="backup_unavailable">This phone can\'t translate by itself: %1$s</string>
+    <string name="backup_unknown_language">Gemini can\'t be reached, and this phone can\'t translate %1$s by itself.</string>
+
     <string name="notification_channel">Live captions</string>
     <string name="notification_title">Live Caption is running</string>
     <string name="notification_text">Tap to open settings</string>
+    <string name="notification_offline">This phone translates until Gemini is available again.</string>
     <string name="listening">Listening…</string>
     <string name="close">Close captions</string>
     <string name="voice_toggle">Spoken translation</string>

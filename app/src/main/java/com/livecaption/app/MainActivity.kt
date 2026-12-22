@@ -31,6 +31,7 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 import com.livecaption.app.databinding.ActivityMainBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
@@ -48,6 +49,9 @@ class MainActivity : AppCompatActivity() {
     private var previewPlayer: PcmPlayer? = null
     private var previewJob: Job? = null
     private var voiceCheck: Job? = null
+
+    /** Looks which models for translating without internet are on this phone. */
+    private var backupCheck: Job? = null
 
     private val starter = CaptionStarter(this) { if (it == CaptionStarter.Outcome.STARTED) releasePreview() }
 
@@ -70,7 +74,9 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                CaptionState.status.collect(::showStatus)
+                launch { CaptionState.status.collect(::showStatus) }
+                // Captions download what they need themselves.
+                launch { merge(DownloadService.status, CaptionState.status).collect { refreshBackup() } }
             }
         }
     }
@@ -168,16 +174,27 @@ class MainActivity : AppCompatActivity() {
         terms.setText(prefs.terms)
         terms.doAfterTextChanged { prefs.terms = it?.toString().orEmpty() }
 
-        sourceLanguage.adapter = dropdown(SpeechLanguage.ALL)
-        sourceLanguage.setSelection(SpeechLanguage.ALL.indexOf(SpeechLanguage.byModelName(prefs.sourceModel)))
-        sourceLanguage.onSelected { prefs.sourceModel = SpeechLanguage.ALL[it].modelName }
+        for (list in listOf(sourceLanguage, backupLanguage)) {
+            list.adapter = dropdown(SpeechLanguage.ALL)
+            list.setSelection(SpeechLanguage.ALL.indexOf(selectedSource()))
+            list.onSelected(::onSourceSelected)
+        }
 
         targetLanguage.onSelected {
             prefs.targetTag = targets.getOrNull(it)?.tag.orEmpty()
             updateHints()
             refreshVoice()
+            refreshBackup()
             updatePreview()
         }
+
+        offlineBackup.isChecked = prefs.offlineBackup
+        offlineBackup.setOnCheckedChangeListener { _, checked ->
+            prefs.offlineBackup = checked
+            if (!checked) DownloadService.cancel(this@MainActivity)
+            refreshBackup()
+        }
+        backupDownload.setOnClickListener { onBackupButton() }
 
         audioSource.check(if (prefs.useMicrophone) R.id.sourceMic else R.id.sourceDevice)
         audioSourceHint.movementMethod = LinkMovementMethod.getInstance() // the tappable adb command
@@ -332,6 +349,15 @@ class MainActivity : AppCompatActivity() {
         prefs.targetTag = targets.getOrNull(index)?.tag.orEmpty()
         updateHints()
         refreshVoice()
+        refreshBackup()
+    }
+
+    /** One choice for all engines, also for what listens when Gemini Live can't. */
+    private fun onSourceSelected(index: Int) = with(binding) {
+        prefs.sourceModel = SpeechLanguage.ALL[index].modelName
+        // Each list reports a new selection, which comes back here.
+        listOf(sourceLanguage, backupLanguage).forEach { if (it.selectedItemPosition != index) it.setSelection(index) }
+        refreshBackup()
     }
 
     private fun updateHints() {
@@ -339,7 +365,57 @@ class MainActivity : AppCompatActivity() {
             prefs.engine == TranslationEngine.OFFLINE && prefs.targetTag == TargetLanguage.KHMER
     }
 
+    private fun selectedSource(): SpeechLanguage = SpeechLanguage.byModelName(prefs.sourceModel)
+
     private fun selectedTarget(): TargetLanguage? = catalog.firstOrNull { it.tag == prefs.targetTag }
+
+    /** Shows whether this phone can translate without Gemini, and offers what it takes. */
+    private fun refreshBackup() = with(binding) {
+        backupCheck?.cancel()
+        val source = selectedSource()
+        val target = selectedTarget()
+        val live = prefs.engine == TranslationEngine.LIVE
+        // The Gemini engine doesn't translate what is already in the right language.
+        backupSettings.isVisible = prefs.engine.needsApiKey && target != null && (live || source.translateTag != target.tag)
+        if (target == null) return@with
+        offlineBackup.isVisible = target.offline
+        backupHint.text = if (target.offline) getString(R.string.offline_backup_hint)
+        else getString(R.string.offline_backup_impossible, target.displayName())
+        backupModels.isVisible = target.offline && prefs.offlineBackup
+        backupLanguageSettings.isVisible = live
+        val status = DownloadService.status.value
+        backupProgress.isVisible = status is DownloadStatus.Running
+        backupDownload.setText(if (status is DownloadStatus.Running) R.string.cancel else R.string.download)
+        if (status is DownloadStatus.Running) {
+            backupStatus.text = getString(R.string.download_progress, status.what, status.percent)
+            backupProgress.setProgressCompat(status.percent, true)
+            backupDownload.isVisible = true
+            return@with
+        }
+        val models = OfflineModels(this@MainActivity).forSpeech(source, target)
+        if (models == null) {
+            backupStatus.setText(R.string.offline_backup_same_language)
+            backupDownload.isVisible = false
+            return@with
+        }
+        backupCheck = lifecycleScope.launch {
+            val missingMb = models.filterNot { it.isInstalled() }.sumOf { it.sizeMb }
+            backupDownload.isVisible = missingMb > 0
+            backupStatus.text = when {
+                missingMb == 0 && CaptionState.status.value == CaptionStatus.Running && source !in CaptionState.offlineLanguages ->
+                    getString(R.string.offline_backup_restart)
+                missingMb == 0 -> getString(R.string.offline_backup_ready, source.label, target.displayName())
+                status is DownloadStatus.Failed && status.what == DownloadService.nameOf(source, target) ->
+                    getString(R.string.download_failed, status.message)
+                else -> getString(R.string.offline_backup_needs_download, missingMb)
+            }
+        }
+    }
+
+    private fun onBackupButton() {
+        if (DownloadService.status.value is DownloadStatus.Running) return DownloadService.cancel(this)
+        DownloadService.start(this, selectedSource(), selectedTarget() ?: return)
+    }
 
     /** Shows how the translation will be spoken, and checks that a voice exists for the language. */
     private fun refreshVoice() = with(binding) {
@@ -470,7 +546,8 @@ class MainActivity : AppCompatActivity() {
         // Looks and voice settings apply to running captions at once.
         listOf(
             engineOffline, engineGemini, engineLive, apiKeyLayout, topicLayout, toneNatural, tonePolite, toneCasual,
-            termsLayout, sourceLanguage, targetLanguage, sourceDevice, sourceMic, saveTranscripts, identifySpeakers,
+            termsLayout, sourceLanguage, targetLanguage, offlineBackup, backupLanguage, sourceDevice, sourceMic,
+            saveTranscripts, identifySpeakers,
         ).forEach { it.isEnabled = editable }
     }
 

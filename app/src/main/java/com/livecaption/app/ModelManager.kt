@@ -3,6 +3,8 @@ package com.livecaption.app
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -11,11 +13,19 @@ import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
 import kotlin.coroutines.coroutineContext
 
+/** All of a file has arrived, but not as it should be. */
+class DamagedDownloadException(name: String) : IOException("$name arrived damaged, please try again")
+
 /** Downloads and unpacks Vosk speech models into app-private storage. */
 object ModelManager {
+    private val locks = ConcurrentHashMap<String, Mutex>()
+
+    /** Nothing else gets the model [name] meanwhile: captions may start while the settings are downloading it. */
+    suspend fun <T> alone(name: String, block: suspend () -> T): T = locks.getOrPut(name) { Mutex() }.withLock { block() }
 
     private fun modelsDir(context: Context) = File(context.filesDir, "models")
 
@@ -47,10 +57,14 @@ object ModelManager {
         sizeMb: Int,
         onProgress: (Int) -> Unit,
     ): File = withContext(Dispatchers.IO) {
-        val root = modelsDir(context).apply { mkdirs() }
-        val target = File(root, name)
-        if (target.isDirectory) return@withContext target
+        val target = File(modelsDir(context), name)
+        if (!target.isDirectory) alone(name) { if (!target.isDirectory) install(context, target, url, sizeMb, onProgress) }
+        target
+    }
 
+    private suspend fun install(context: Context, target: File, url: String, sizeMb: Int, onProgress: (Int) -> Unit) {
+        val name = target.name
+        val root = target.parentFile!!.apply { mkdirs() }
         val zip = File(context.cacheDir, "$name.zip")
         val staging = File(root, "$name.tmp")
         try {
@@ -68,7 +82,6 @@ object ModelManager {
             // Archives contain a single top-level folder holding the model.
             val inner = staging.listFiles()?.singleOrNull { it.isDirectory } ?: staging
             if (!inner.renameTo(target)) throw IOException("Could not install the model")
-            target
         } finally {
             zip.delete()
             staging.deleteRecursively()
@@ -104,7 +117,7 @@ object ModelManager {
         }
         if (sha256 != null && sha256(part, ranges) != sha256) {
             part.delete()
-            throw IOException("${dest.name} arrived damaged, please try again")
+            throw DamagedDownloadException(dest.name)
         }
         if (!part.renameTo(dest)) throw IOException("Could not save ${dest.name}")
     }

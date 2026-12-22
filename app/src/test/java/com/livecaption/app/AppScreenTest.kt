@@ -14,6 +14,7 @@ import android.speech.tts.TextToSpeech
 import android.view.View
 import android.widget.Button
 import android.widget.CompoundButton
+import android.widget.Spinner
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ApplicationProvider
@@ -30,9 +31,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowSettings
 import org.robolectric.shadows.ShadowTextToSpeech
 import org.robolectric.shadows.ShadowToast
+import java.io.File
 import java.lang.reflect.Proxy
 import java.time.Duration
 import java.util.Locale
@@ -50,6 +54,8 @@ class AppScreenTest {
 
     @Before
     fun nothingRuns() {
+        DownloadService.status.value = DownloadStatus.Idle
+        CaptionState.offlineLanguages = emptyList()
         CaptionState.status.value = CaptionStatus.Idle
         CaptionState.currentTranscript.value = null
         CaptionState.readingAloud.value = false
@@ -57,9 +63,9 @@ class AppScreenTest {
 
     // region Settings
 
-    private fun settings(engine: TranslationEngine): Activity {
+    private fun settings(engine: TranslationEngine, target: String = TargetLanguage.KHMER): Activity {
         prefs.engine = engine
-        prefs.targetTag = TargetLanguage.KHMER
+        prefs.targetTag = target
         return Robolectric.buildActivity(MainActivity::class.java).setup().get().also { idle() }
     }
 
@@ -111,8 +117,110 @@ class AppScreenTest {
         val screen = settings(TranslationEngine.GEMINI)
         CaptionState.status.value = CaptionStatus.Running
         idle()
-        for (id in listOf(R.id.termsLayout, R.id.tonePolite, R.id.apiKeyLayout)) assertFalse(screen.findViewById<View>(id).isEnabled)
+        for (id in listOf(R.id.termsLayout, R.id.tonePolite, R.id.apiKeyLayout, R.id.offlineBackup)) {
+            assertFalse(screen.findViewById<View>(id).isEnabled)
+        }
         for (id in listOf(R.id.naturalVoice, R.id.voiceMan)) assertTrue(screen.findViewById<View>(id).isEnabled)
+    }
+
+    private fun Activity.textOf(id: Int) = findViewById<TextView>(id).text.toString()
+
+    private val downloads = DownloadService::class.java.name
+
+    private fun installModels(language: SpeechLanguage) {
+        File(app.filesDir, "models/${language.modelName}").mkdirs()
+        val khmer = File(app.filesDir, "nllb").apply { mkdirs() }
+        listOf("tokenizer.json", "encoder_model_quantized.onnx", "decoder_model_merged_quantized.onnx")
+            .forEach { File(khmer, it).createNewFile() }
+    }
+
+    @Test
+    fun translatingWithoutInternetIsOfferedWhereItHelps() {
+        assertFalse("it never needs internet", settings(TranslationEngine.OFFLINE).shows(R.id.backupSettings))
+
+        val gemini = settings(TranslationEngine.GEMINI)
+        assertTrue(gemini.findViewById<CompoundButton>(R.id.offlineBackup).isChecked)
+        assertEquals("Needs a one-time download of about 690 MB. Use Wi-Fi.", gemini.textOf(R.id.backupStatus))
+        assertTrue(gemini.shows(R.id.backupDownload))
+        for (id in listOf(R.id.backupLanguage, R.id.backupProgress)) assertFalse(gemini.shows(id))
+        gemini.findViewById<View>(R.id.offlineBackup).performClick()
+        assertFalse(prefs.offlineBackup)
+        assertFalse(gemini.shows(R.id.backupStatus))
+        assertEquals("a download ends, too", downloads, shadowOf(app).nextStoppedService.component?.className)
+        prefs.offlineBackup = true
+
+        assertTrue("the phone has to know the language", settings(TranslationEngine.LIVE).shows(R.id.backupLanguage))
+
+        val burmese = settings(TranslationEngine.GEMINI, "my")
+        assertEquals("Without internet, this phone can't translate into Burmese.", burmese.textOf(R.id.backupHint))
+        for (id in listOf(R.id.offlineBackup, R.id.backupStatus)) assertFalse(burmese.shows(id))
+
+        // English speech needs no translation into English, but Gemini Live also hears other languages.
+        assertFalse(settings(TranslationEngine.GEMINI, "en").shows(R.id.backupSettings))
+        val live = settings(TranslationEngine.LIVE, "en")
+        assertEquals(app.getString(R.string.offline_backup_same_language), live.textOf(R.id.backupStatus))
+        assertFalse(live.shows(R.id.backupDownload))
+    }
+
+    @Test
+    fun modelsForTranslatingWithoutInternetAreDownloaded() {
+        val screen = settings(TranslationEngine.LIVE)
+        val french = SpeechLanguage.ALL.indexOfFirst { it.label == "French" }
+        screen.findViewById<Spinner>(R.id.backupLanguage).setSelection(french)
+        screen.layout()
+        idle()
+        assertEquals(SpeechLanguage.ALL[french].modelName, prefs.sourceModel)
+        assertEquals("Needs a one-time download of about 691 MB. Use Wi-Fi.", screen.textOf(R.id.backupStatus))
+
+        val button = screen.findViewById<Button>(R.id.backupDownload)
+        button.performClick()
+        val started = shadowOf(app).nextStartedService
+        assertEquals(downloads, started.component?.className)
+        assertEquals(SpeechLanguage.ALL[french].modelName, started.getStringExtra(DownloadService.EXTRA_SOURCE))
+        assertEquals("km", started.getStringExtra(DownloadService.EXTRA_TARGET))
+
+        DownloadService.status.value = DownloadStatus.Running("French → Khmer", 37)
+        idle()
+        assertEquals("Downloading French → Khmer: 37%", screen.textOf(R.id.backupStatus))
+        assertTrue(screen.shows(R.id.backupProgress))
+        assertEquals("Cancel", button.text)
+        button.performClick()
+        assertEquals(downloads, shadowOf(app).nextStoppedService.component?.className)
+
+        // Robolectric's phone has no internet.
+        val service = Robolectric.buildService(DownloadService::class.java, started).create().startCommand(0, 1).get()
+        idle()
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertEquals("The download stopped: No internet connection", screen.textOf(R.id.backupStatus))
+        assertEquals("Download", button.text)
+        assertFalse(screen.shows(R.id.backupProgress))
+
+        installModels(SpeechLanguage.ALL[french])
+        DownloadService.status.value = DownloadStatus.Idle
+        idle()
+        assertEquals("Ready: this phone can translate from French to Khmer by itself.", screen.textOf(R.id.backupStatus))
+        assertFalse(screen.shows(R.id.backupDownload))
+    }
+
+    @Test
+    fun captionsThatStartedBeforeTheDownloadAreStartedAgain() {
+        val english = SpeechLanguage.ALL.first()
+        val screen = settings(TranslationEngine.LIVE)
+        CaptionState.status.value = CaptionStatus.Running
+        DownloadService.status.value = DownloadStatus.Running("English (US) → Khmer", 99)
+        installModels(english)
+        DownloadService.status.value = DownloadStatus.Idle
+        idle()
+        assertEquals("Ready. Stop the captions and start them again to use it.", screen.textOf(R.id.backupStatus))
+
+        CaptionState.status.value = CaptionStatus.Idle
+        idle()
+        val ready = "Ready: this phone can translate from ${english.label} to Khmer by itself."
+        assertEquals(ready, screen.textOf(R.id.backupStatus))
+        CaptionState.offlineLanguages = listOf(english)
+        CaptionState.status.value = CaptionStatus.Running
+        idle()
+        assertEquals(ready, screen.textOf(R.id.backupStatus))
     }
 
     // endregion
@@ -268,10 +376,16 @@ class AppScreenTest {
     private fun Activity.line(n: Int): View =
         findViewById<RecyclerView>(R.id.lines).findViewHolderForAdapterPosition(n)!!.itemView
 
-    /** The phone's text-to-speech reports that it is ready. */
-    private fun voiceIsReady() = shadowOf(ShadowTextToSpeech.getLastTextToSpeechInstance()).also {
-        it.onInitListener.onInit(TextToSpeech.SUCCESS)
-    }
+    /** The phone's text-to-speech reports that it is ready. Returns at the moment it is [done], not later. */
+    private fun voiceIsReady(done: (ShadowTextToSpeech) -> Boolean = { it.spokenTextList.isNotEmpty() }) =
+        shadowOf(ShadowTextToSpeech.getLastTextToSpeechInstance()).also {
+            it.onInitListener.onInit(TextToSpeech.SUCCESS)
+            val main = shadowOf(Looper.getMainLooper())
+            repeat(1_000) { _ ->
+                if (done(it)) return@also
+                if (main.isIdle) Thread.sleep(5) else main.runOneTask() // The language is set in the background.
+            }
+        }
 
     @Test
     fun tappedLineIsReadInTheTranslationsLanguage() {
@@ -328,7 +442,7 @@ class AppScreenTest {
     fun missingVoiceIsExplained() {
         val screen = openTranscript(TranscriptLine(2_000, 6_000, "Good morning.", "អរុណសួស្តី។")).get()
         screen.line(1).performClick()
-        voiceIsReady()
+        voiceIsReady { it.isShutdown }
         idle()
         screen.layout()
         assertFalse(screen.line(1).isActivated)
@@ -338,6 +452,30 @@ class AppScreenTest {
     // endregion
 
     // region The phone's voice
+
+    /** Remembers who asked it for a language. */
+    @Implements(TextToSpeech::class)
+    class AskedSpeechEngine : ShadowTextToSpeech() {
+        @Implementation
+        override fun setLanguage(locale: Locale): Int {
+            askedOn = Looper.myLooper()
+            return super.setLanguage(locale)
+        }
+
+        companion object {
+            var askedOn: Looper? = Looper.getMainLooper()
+        }
+    }
+
+    @Test
+    @Config(shadows = [AskedSpeechEngine::class])
+    fun captionsDontStandStillWhileTheSpeechEngineStarts() {
+        ShadowTextToSpeech.addLanguageAvailability(Locale.forLanguageTag("km"))
+        val screen = openTranscript(TranscriptLine(2_000, 6_000, "Good morning.", "អរុណសួស្តី។")).get()
+        screen.line(1).performClick()
+        voiceIsReady()
+        assertNull("not on the main thread", AskedSpeechEngine.askedOn)
+    }
 
     @Test
     fun voiceGoesOnAfterTheSpeechEngineCrashed() {

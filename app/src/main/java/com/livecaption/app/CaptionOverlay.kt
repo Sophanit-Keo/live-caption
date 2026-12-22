@@ -151,7 +151,7 @@ class CaptionOverlay(
         handler.postDelayed(clearIdle, IDLE_CLEAR_MS)
     }
 
-    fun setIndicator(state: CaptionIndicator) = subtitles.setIndicator(state)
+    fun setIndicator(state: CaptionIndicator, offline: Boolean) = subtitles.setIndicator(state, offline)
 
     fun setPaused(paused: Boolean) {
         pauseButton.setImageResource(if (paused) R.drawable.ic_play else R.drawable.ic_pause)

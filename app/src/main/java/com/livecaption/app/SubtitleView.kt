@@ -22,6 +22,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewTreeObserver
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import androidx.appcompat.widget.AppCompatTextView
 
@@ -57,7 +58,7 @@ data class SubtitleAppearance(
     val speakers: Boolean = true,
 )
 
-/** The small dot in the corner of the captions. */
+/** What the small sign in the corner of the captions tells. */
 enum class CaptionIndicator { LISTENING, SPEAKING, CONNECTING, PAUSED }
 
 /** Draws text at reduced opacity, outline included. A span object can mark only one range. */
@@ -182,6 +183,12 @@ class SubtitleView @JvmOverloads constructor(
         addView(primary, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
     }
     private val dot = View(context)
+
+    /** Replaces [dot] while the phone translates without internet. */
+    private val cloud = ImageView(context).apply {
+        setImageResource(R.drawable.ic_cloud_off)
+        visibility = GONE
+    }
     private val boxBackground = GradientDrawable().apply { cornerRadius = dp(14f) }
     private var pulse: ObjectAnimator? = null
     private var appearance = SubtitleAppearance()
@@ -206,6 +213,13 @@ class SubtitleView @JvmOverloads constructor(
             },
         )
         dot.background = GradientDrawable().apply { shape = GradientDrawable.OVAL }
+        addView(
+            cloud,
+            LayoutParams(dp(14f).toInt(), dp(14f).toInt(), Gravity.TOP or Gravity.START).apply {
+                leftMargin = dp(3f).toInt()
+                topMargin = dp(3f).toInt()
+            },
+        )
         apply(appearance)
         setIndicator(CaptionIndicator.LISTENING)
     }
@@ -371,20 +385,24 @@ class SubtitleView @JvmOverloads constructor(
             .build()
             .lineCount
 
-    fun setIndicator(state: CaptionIndicator) {
+    /** [offline]: the phone translates by itself although an online engine is chosen. */
+    fun setIndicator(state: CaptionIndicator, offline: Boolean = false) {
         indicator = state
-        (dot.background as GradientDrawable).setColor(
-            when (state) {
-                CaptionIndicator.LISTENING -> Color.argb(150, 255, 255, 255)
-                CaptionIndicator.SPEAKING -> Color.rgb(76, 217, 100)
-                CaptionIndicator.CONNECTING -> Color.rgb(255, 179, 0)
-                CaptionIndicator.PAUSED -> Color.argb(110, 160, 160, 160)
-            },
-        )
+        val color = when (state) {
+            CaptionIndicator.LISTENING -> Color.argb(150, 255, 255, 255)
+            CaptionIndicator.SPEAKING -> Color.rgb(76, 217, 100)
+            CaptionIndicator.CONNECTING -> Color.rgb(255, 179, 0)
+            CaptionIndicator.PAUSED -> Color.argb(110, 160, 160, 160)
+        }
+        (dot.background as GradientDrawable).setColor(color)
+        cloud.setColorFilter(color)
+        dot.visibility = if (offline) GONE else VISIBLE
+        cloud.visibility = if (offline) VISIBLE else GONE
         pulse?.cancel()
         dot.alpha = 1f
+        cloud.alpha = 1f
         if (state == CaptionIndicator.SPEAKING || state == CaptionIndicator.CONNECTING) {
-            pulse = ObjectAnimator.ofFloat(dot, ALPHA, 1f, 0.3f).apply {
+            pulse = ObjectAnimator.ofFloat(if (offline) cloud else dot, ALPHA, 1f, 0.3f).apply {
                 duration = 650
                 repeatMode = ValueAnimator.REVERSE
                 repeatCount = ValueAnimator.INFINITE

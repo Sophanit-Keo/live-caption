@@ -2,8 +2,11 @@ package com.livecaption.app
 
 import android.content.Context
 import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.common.model.RemoteModelManager
+import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
@@ -24,7 +27,7 @@ data class TranslatedLine(val source: String, val translation: String, val parts
 /** The service asked us to slow down; try again after [retryAfterMs]. */
 class RateLimitedException(val retryAfterMs: Long, message: String) : IOException(message)
 
-interface TextTranslator {
+interface TextTranslator : AutoCloseable {
     /**
      * Minimum pause between translations of the unfinished sentence, or null to
      * translate finished sentences only.
@@ -56,14 +59,15 @@ interface TextTranslator {
         draft: Boolean = false,
     ): String
 
-    fun close()
+    override fun close()
 }
 
 /** Whether the same request may work a moment later: the connection failed or the service had a hiccup. */
 internal fun isTransient(e: Exception) = e is IOException && (e !is GeminiException || e.code >= 500)
 
 /** Offline translation with ML Kit. */
-class MlKitTranslator(private val context: Context, sourceTag: String, targetTag: String) : TextTranslator {
+class MlKitTranslator(private val context: Context, private val sourceTag: String, private val targetTag: String) :
+    TextTranslator {
     private val client = Translation.getClient(
         TranslatorOptions.Builder().setSourceLanguage(sourceTag).setTargetLanguage(targetTag).build(),
     )
@@ -71,6 +75,8 @@ class MlKitTranslator(private val context: Context, sourceTag: String, targetTag
     override val partialIntervalMs = 0L
 
     override suspend fun prepare(onStatus: (String) -> Unit) {
+        // Asked to download a model it has, ML Kit looks for a newer one, and waits for internet to get it.
+        if (isInstalled(sourceTag) && isInstalled(targetTag)) return
         onStatus(context.getString(R.string.status_downloading_translation))
         client.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
     }
@@ -79,6 +85,28 @@ class MlKitTranslator(private val context: Context, sourceTag: String, targetTag
         client.translate(text).await()
 
     override fun close() = client.close()
+
+    companion object {
+        /** ML Kit has one model per language, of about this size. */
+        const val SIZE_MB = 30
+
+        /** The language that needs no model. */
+        const val BUILT_IN = "en"
+
+        suspend fun isInstalled(tag: String): Boolean =
+            try {
+                RemoteModelManager.getInstance().isModelDownloaded(TranslateRemoteModel.Builder(tag).build()).await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false // Then it can't be used either.
+            }
+
+        suspend fun download(tag: String) {
+            RemoteModelManager.getInstance()
+                .download(TranslateRemoteModel.Builder(tag).build(), DownloadConditions.Builder().build()).await()
+        }
+    }
 }
 
 /** Offline Khmer translation with NLLB-200; downloads the model (about 650 MB) on first use. */
@@ -94,19 +122,10 @@ class OfflineKhmerTranslator(private val context: Context, private val sourceTag
     override suspend fun prepare(onStatus: (String) -> Unit) {
         val source = NllbTranslator.LANGUAGE_CODES[sourceTag]
             ?: throw IllegalArgumentException("Offline Khmer does not support this spoken language")
-        val dir = File(context.filesDir, "nllb").apply { mkdirs() }
-        val total = FILES.sumOf { it.bytes }
-        var before = 0L
-        for (file in FILES) {
-            val base = before
-            val dest = File(dir, file.path.substringAfterLast('/'))
-            ModelManager.downloadFile("$BASE_URL/${file.path}", dest, file.ranges, file.sha256) { done ->
-                onStatus(context.getString(R.string.status_downloading_khmer, ((base + done) * 100 / total).toInt()))
-            }
-            before += file.bytes
-        }
+        download(context) { percent -> onStatus(context.getString(R.string.status_downloading_khmer, percent)) }
         onStatus(context.getString(R.string.status_loading_khmer))
-        nllb = withContext(Dispatchers.Default) { NllbTranslator(dir, graphs(), source) }
+        // Stopped meanwhile, it still finishes loading: under the lock, so that close() frees it afterwards.
+        lock.withLock { withContext(Dispatchers.Default) { nllb = NllbTranslator(modelDir(context), graphs(), source) } }
         // The first translation also reads the model from storage: get that over with before captions start.
         repeat(2) { translate(WARM_UP) }
     }
@@ -140,19 +159,40 @@ class OfflineKhmerTranslator(private val context: Context, private val sourceTag
     /** A published model file: the [ranges] of it that are needed, and their checksum. */
     private class ModelFile(val path: String, val ranges: List<LongRange>, val sha256: String) {
         val bytes = ranges.sumOf { it.last - it.first + 1 }
+        fun on(context: Context) = File(modelDir(context), path.substringAfterLast('/'))
     }
 
-    private companion object {
-        const val WARM_UP = "Welcome everyone, and thank you for watching."
+    companion object {
+        const val SIZE_MB = 650
+
+        private fun modelDir(context: Context) = File(context.filesDir, "nllb")
+
+        fun isInstalled(context: Context): Boolean = FILES.all { it.on(context).isFile }
+
+        /** Downloads what is missing of the model; [onProgress] gets the percentage of all of it. */
+        suspend fun download(context: Context, onProgress: (Int) -> Unit) = ModelManager.alone("nllb") {
+            modelDir(context).mkdirs()
+            val total = FILES.sumOf { it.bytes }
+            var before = 0L
+            for (file in FILES) {
+                val base = before
+                ModelManager.downloadFile("$BASE_URL/${file.path}", file.on(context), file.ranges, file.sha256) { done ->
+                    onProgress(((base + done) * 100 / total).toInt())
+                }
+                before += file.bytes
+            }
+        }
+
+        private const val WARM_UP = "Welcome everyone, and thank you for watching."
 
         /**
          * The revision is fixed because the graphs in the app's assets point to exact places in
          * these files. `tools/nllb_graphs.py` prints the ranges and checksums; the gap in the
          * encoder is a second copy of the vocabulary table (262 MB).
          */
-        const val BASE_URL =
+        private const val BASE_URL =
             "https://huggingface.co/Xenova/nllb-200-distilled-600M/resolve/261c31d1a5732c67cdd16d80e8d6088507c7ccea"
-        val FILES = listOf(
+        private val FILES = listOf(
             ModelFile(
                 NllbTranslator.TOKENIZER_FILE, listOf(0L..17_331_223),
                 "8ac789ad7dabea44d41537822d48c516ba358374c51813e2cba78c006e150c94",

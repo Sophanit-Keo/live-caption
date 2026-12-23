@@ -21,6 +21,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.IOException
 
@@ -325,7 +326,55 @@ class GeminiTranslator(
         internal var backup: Gemini.Model? = null
 
         /** [model] is out of quota until then. */
-        internal var restingUntil = Long.MIN_VALUE
+        private var restingUntil = Long.MIN_VALUE
+
+        /** Finds the first model that this key can use, and returns its answer. */
+        internal suspend fun <T> check(clock: () -> Long, request: suspend (Gemini.Model) -> T): T {
+            val (best, answer) = Gemini.withFallback(MODELS) { candidate ->
+                try {
+                    Result.success(request(candidate))
+                } catch (e: RateLimitedException) {
+                    Result.failure(e) // The key works; it is only out of quota for the moment.
+                }
+            }
+            model = best
+            backup = MODELS.dropWhile { it.id != best.id }.getOrNull(1)
+            isChecked = true
+            (answer.exceptionOrNull() as? RateLimitedException)?.let { restingUntil = clock() + it.retryAfterMs }
+            return answer.getOrThrow()
+        }
+
+        /** The answer of the best model, or of its [backup] if the request [mayUseBackup]. */
+        internal suspend fun <T> ask(
+            clock: () -> Long,
+            mayUseBackup: Boolean = true,
+            request: suspend (Gemini.Model) -> T,
+        ): T {
+            if (!isChecked) return check(clock, request)
+            val problem = if (clock() < restingUntil) {
+                RateLimitedException(restingUntil - clock(), "Gemini rate limit reached")
+            } else {
+                try {
+                    return request(model)
+                } catch (e: RateLimitedException) {
+                    restingUntil = clock() + e.retryAfterMs
+                    e
+                } catch (e: GeminiException) {
+                    if (e.code < 500) throw e
+                    e
+                }
+            }
+            val second = backup?.takeIf { mayUseBackup } ?: throw problem
+            return try {
+                request(second)
+            } catch (e: RateLimitedException) {
+                // Neither works now: report the one that comes back first.
+                throw if (problem is RateLimitedException && problem.retryAfterMs > e.retryAfterMs) e else problem
+            } catch (e: GeminiException) {
+                if (e.code < 500) backup = null // It can't use that one.
+                throw problem
+            }
+        }
     }
 
     // Free keys allow only a limited number of requests per minute: finished sentences come
@@ -337,46 +386,30 @@ class GeminiTranslator(
     override val mergesSentences = true
 
     val modelId: String get() = key.model.id
+    private val corrector = KhmerCorrector.of(target, style, apiKey, key, baseUrl, clock)
 
     /** Picks the first model this key can use; a wrong key fails here, before captions start. */
     override suspend fun prepare(onStatus: (String) -> Unit) {
         if (connectingMessage.isNotEmpty()) onStatus(connectingMessage)
-        key.model = Gemini.withFallback(MODELS) { candidate ->
-            try {
-                request(candidate, "Hello", emptyList(), VoiceType.UNKNOWN)
-            } catch (e: RateLimitedException) {
-                "" // The key works; it is only out of quota for the moment.
-            }
-        }.first
-        key.backup = MODELS.dropWhile { it.id != modelId }.getOrNull(1)
-        key.isChecked = true
+        try {
+            key.check(clock) { request(it, "Hello", emptyList(), VoiceType.UNKNOWN) }
+        } catch (e: RateLimitedException) {
+            Unit // It works, but not at the moment.
+        }
     }
 
     override suspend fun translate(text: String, context: List<TranslatedLine>, voice: VoiceType, draft: Boolean): String {
-        val problem = if (clock() < key.restingUntil) {
-            RateLimitedException(key.restingUntil - clock(), "Gemini rate limit reached")
-        } else {
-            try {
-                return request(key.model, text, context, voice)
-            } catch (e: RateLimitedException) {
-                key.restingUntil = clock() + e.retryAfterMs
-                e
-            } catch (e: GeminiException) {
-                if (e.code < 500) throw e
-                e
-            }
-        }
         // Drafts are not worth the backup's quota.
-        val second = key.backup?.takeUnless { draft } ?: throw problem
-        return try {
-            request(second, text, context, voice)
-        } catch (e: RateLimitedException) {
-            // Neither works now: report the one that comes back first.
-            throw if (problem is RateLimitedException && problem.retryAfterMs > e.retryAfterMs) e else problem
-        } catch (e: GeminiException) {
-            if (e.code < 500) key.backup = null // It can't use that one.
-            throw problem
+        val translation = key.ask(clock, mayUseBackup = !draft) { request(it, text, context, voice) }
+        if (corrector == null || !KhmerLetters.foreignIn(translation)) return translation
+        val corrected = try {
+            if (draft) null else withTimeoutOrNull(CORRECTION_TIMEOUT_MS) { corrector.correct(translation, text) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
         }
+        return corrected ?: KhmerLetters.from(translation)
     }
 
     private suspend fun request(choice: Gemini.Model, text: String, context: List<TranslatedLine>, voice: VoiceType): String =
@@ -431,6 +464,9 @@ class GeminiTranslator(
     companion object {
         /** A caption that takes longer than this is asked for again. */
         private const val CAPTION_TIMEOUT_MS = 10_000L
+
+        /** The translation is there already, only some of its letters are wrong: that isn't worth a long wait. */
+        private const val CORRECTION_TIMEOUT_MS = 2_000L
 
         /**
          * Tried in order. 3.5 Flash-Lite is Google's low-latency model for translation and thinks

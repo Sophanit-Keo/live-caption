@@ -19,8 +19,10 @@ import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -51,6 +53,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 /**
@@ -180,11 +183,30 @@ class CaptionServiceTest {
         }
     }
 
+    /** Gemini Live and Gemini's text models: each request waits until the test has an answer for it. */
+    private class Google : Dispatcher() {
+        val live = LinkedBlockingQueue<MockResponse>()
+        val text = LinkedBlockingQueue<MockResponse>()
+        private val gone = MockResponse().setResponseCode(503)
+
+        override fun dispatch(request: RecordedRequest): MockResponse {
+            val answers = if (request.path!!.startsWith("/live")) live else text
+            return answers.take().also { if (it === gone) answers.add(gone) }
+        }
+
+        override fun shutdown() {
+            live.add(gone)
+            text.add(gone)
+        }
+    }
+
     // endregion
 
     private lateinit var service: ServiceController<CaptionService>
-    private val server = MockWebServer()
+    private val google = Google()
+    private val server = MockWebServer().apply { dispatcher = google }
     private val realUrl = CaptionSession.liveUrl
+    private val realTextUrl = CaptionSession.textUrl
 
     @Before
     fun setUp() {
@@ -192,6 +214,7 @@ class CaptionServiceTest {
         ShadowAudioRecord.setSourceProvider { records.getOrPut(it) { Sound() } }
         CaptionService.openModels = ::Models
         CaptionSession.liveUrl = { server.url("/live").toString().replaceFirst("http", "ws") }
+        CaptionSession.textUrl = { server.url("/text").toString() }
         CaptionState.status.value = CaptionStatus.Idle
         prefs.useMicrophone = true
         prefs.identifySpeakers = false
@@ -214,6 +237,7 @@ class CaptionServiceTest {
         ShadowAudioRecord.clearSource()
         CaptionService.openModels = ::OfflineModels
         CaptionSession.liveUrl = realUrl
+        CaptionSession.textUrl = realTextUrl
         server.shutdown()
     }
 
@@ -237,8 +261,12 @@ class CaptionServiceTest {
         }
     }
 
+    /** Must be true for everything that can be read on the screen, at any moment. */
+    private var isAllowed: (String) -> Boolean = { true }
+
     private fun pass(ms: Long) {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+        assertEquals(emptyList<String>(), texts.filterNot(isAllowed))
         startVoices()
         Thread.sleep(2)
     }
@@ -620,7 +648,7 @@ class CaptionServiceTest {
     }
 
     /** The next connection to Gemini. */
-    private fun gemini() = FakeGemini().also { server.enqueue(MockResponse().withWebSocketUpgrade(it)) }
+    private fun gemini() = FakeGemini().also { google.live.add(MockResponse().withWebSocketUpgrade(it)) }
 
     private fun FakeGemini.target() =
         next().getJSONObject("setup").getJSONObject("generationConfig").getJSONObject("translationConfig").getString("targetLanguageCode")
@@ -692,6 +720,136 @@ class CaptionServiceTest {
         gemini.says("km: Let's go.")
         waitForText("km: Let's go.")
         assertFalse("each has its own line", texts.any { "សួស្តីkm" in it || "សួស្តី km" in it })
+    }
+
+    /** The next answer of Gemini's text model. */
+    private fun textModelAnswers(text: String) =
+        google.text.add(MockResponse().setBody("""{"candidates":[{"content":{"parts":[{"text":"$text"}]}}]}"""))
+
+    /** Everything that is saved of the translation. */
+    private fun saved() = transcripts().flatMap { it.lines }.map { it.translation }
+
+    @Test
+    fun khmerIsFreeOfThaiLetters() {
+        isAllowed = { !KhmerLetters.foreignIn(it) }
+        prefs.saveTranscripts = true
+        online()
+        val gemini = gemini()
+        open(TranslationEngine.LIVE)
+        waitFor("a connection") { gemini.opened.isNotEmpty() }
+        val setup = gemini.next().getJSONObject("setup")
+        assertEquals("""{"languageCodes":["km-KH"]}""", setup.getJSONObject("outputAudioTranscription").toString())
+        gemini.ready()
+        waitForCaptions()
+
+        gemini.hears("I want to go to the market.", "en")
+        for (piece in listOf("ខ្ញុំចង់", "ទៅ ตลา", "ด", " ព្រឹកនេះ។")) gemini.says(piece)
+        gemini.send("""{"serverContent":{"turnComplete":true}}""")
+        waitForText("ខ្ញុំចង់ទៅ តលាត ព្រឹកនេះ។") // By its sound, at once.
+        waitFor("the transcript") { saved() == listOf("ខ្ញុំចង់ទៅ តលាត ព្រឹកនេះ។") }
+        waitFor("a question to the text model") { server.requestCount == 2 }
+        textModelAnswers("ខ្ញុំចង់ទៅ ផ្សារ ព្រឹកនេះ។")
+        waitForText("ខ្ញុំចង់ទៅ ផ្សារ ព្រឹកនេះ។")
+        waitFor("the transcript is corrected") { saved() == listOf("ខ្ញុំចង់ទៅ ផ្សារ ព្រឹកនេះ។") }
+        server.takeRequest()
+        val question = server.takeRequest().body.readUtf8()
+        assertTrue(question, "ខ្ញុំចង់ទៅ ตลาด ព្រឹកនេះ។" in question && "I want to go to the market." in question)
+
+        // The next sentence is right, and the last one doesn't come back after it has gone.
+        gemini.hears("Yes.", "en")
+        gemini.says("បាទ។")
+        waitForText("បាទ។")
+        repeat(50) { pass(200) }
+        assertFalse(texts.any { "បាទ" in it })
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun aLateCorrectionDoesNotBringOldCaptionsBack() {
+        isAllowed = { !KhmerLetters.foreignIn(it) }
+        prefs.saveTranscripts = true
+        val gemini = openLive()
+        gemini.hears("At the market.", "en")
+        gemini.says("នៅ ตลาด។")
+        waitForText("នៅ តលាត។")
+        repeat(50) { pass(200) }
+        assertFalse("nobody has said anything for 10 seconds", texts.any { "នៅ" in it })
+        gemini.send("""{"serverContent":{"turnComplete":true}}""")
+        textModelAnswers("នៅផ្សារ។")
+        waitFor("the transcript is corrected") { saved() == listOf("នៅផ្សារ។") }
+        repeat(20) {
+            pass(10)
+            assertFalse(texts.any { "នៅ" in it })
+        }
+    }
+
+    /** After a pause, somebody speaks again: that isn't translated yet. */
+    @Test
+    fun whatHasGoneDoesNotComeBack() {
+        val gemini = openLive()
+        gemini.hears("At the market.", "en")
+        gemini.says("នៅផ្សារ។")
+        waitForText("នៅផ្សារ។")
+        repeat(50) { pass(200) }
+        assertFalse(texts.any { "នៅ" in it })
+        gemini.hears("Yes.", "en")
+        waitForText("Yes.")
+        assertFalse(texts.any { "នៅ" in it })
+        gemini.says("បាទ។")
+        waitForText("បាទ។")
+        assertFalse(texts.any { "នៅ" in it })
+    }
+
+    /** What is still there may be read until its successor comes, even if that takes long. */
+    @Test
+    fun aTranslationStaysWhileSomebodySpeaks() {
+        val gemini = openLive()
+        gemini.hears("At the market.", "en")
+        gemini.says("នៅផ្សារ។")
+        waitForText("នៅផ្សារ។")
+        for (second in 1..12) {
+            gemini.hears(" word$second", "en")
+            waitFor("word$second") { texts.any { "word$second" in it } }
+            repeat(5) { pass(200) }
+            assertTrue("after $second seconds", texts.any { "នៅផ្សារ។" in it })
+        }
+    }
+
+    @Test
+    fun whatThePhoneTranslatedDoesNotComeBackEither() {
+        open()
+        waitForCaptions()
+        ears.single().say("good morning")
+        waitForText("km: Good morning.")
+        repeat(50) { pass(200) }
+        assertFalse(texts.any { "Good morning" in it })
+        ears.single().begin("how are")
+        repeat(5) { pass(100) }
+        assertEquals(emptyList<String>(), texts.filter { "Good morning" in it })
+    }
+
+    @Test
+    fun captionsCanEndDuringACorrection() {
+        isAllowed = { !KhmerLetters.foreignIn(it) }
+        prefs.saveTranscripts = true
+        val gemini = openLive()
+        gemini.hears("Yes.", "en")
+        gemini.says("บาท។ ")
+        gemini.says("เพล")
+        waitForText("ពេល")
+        waitFor("a question to the text model") { server.requestCount == 2 }
+
+        prefs.targetTag = "th"
+        val second = gemini()
+        waitFor("a second connection") { second.opened.isNotEmpty() }
+        isAllowed = { true }
+        second.target()
+        second.ready()
+        waitFor("the first one is closed") { gemini.closed.isNotEmpty() }
+        waitForCaptions()
+        second.says("ใช่ครับ")
+        waitForText("ใช่ครับ") // Thai captions have Thai letters.
+        waitFor("the transcript") { "បាទ។ ពេល" in saved() }
     }
 
     @Test

@@ -116,6 +116,17 @@ class TranscriptTest {
     }
 
     @Test
+    fun aLineCanGetABetterTranslation() {
+        val recorder = TranscriptRecorder(store, info("r1")) { 50_000 }
+        recorder.add("Yes.", "ប៉ាត។", start = 51_000, end = 52_000, speaker = null)
+        recorder.add("Time.", "ពេល។", start = 53_000, end = 54_000, speaker = null)
+        recorder.correct(51_000, " បាទ។ ")
+        recorder.correct(99_000, "There is no such line.")
+        recorder.finish()
+        assertEquals(listOf("Yes." to "បាទ។", "Time." to "ពេល។"), finished("r1").lines.map { it.original to it.translation })
+    }
+
+    @Test
     fun theNextLanguagesTranscriptIsAlreadyRunningWhenAnEmptyOneGoes() {
         val first = TranscriptRecorder(store, info("r1")) { 0 }
         val second = TranscriptRecorder(store, info("r2")) { 0 }

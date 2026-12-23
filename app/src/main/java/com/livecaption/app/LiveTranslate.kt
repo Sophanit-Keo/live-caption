@@ -29,10 +29,18 @@ class LiveTranslateSession(
     private val model: Model = MODELS.first(),
     /** One of Google's preset voices for everything, or null to imitate each speaker's voice. */
     private val voiceName: String? = null,
+    /** The language that the voice speaks, for its transcript ("km-KH"), or null: then Gemini finds out by listening. */
+    private val transcriptLanguage: String? = null,
 ) : WebSocketListener() {
 
-    /** A Live Translate model, and whether it can speak with [presetVoices]. */
-    data class Model(val id: String, val presetVoices: Boolean)
+    /**
+     * A Live Translate model, and whether it can speak with [presetVoices]. The [languageHint] for its
+     * transcript is documented, but not whether each model accepts it: [LiveTranslator] can do without.
+     */
+    data class Model(val id: String, val presetVoices: Boolean, val languageHint: Boolean = true)
+
+    /** Gemini is told in which language it writes down its own voice. */
+    val hasLanguageHint: Boolean get() = model.languageHint && transcriptLanguage != null
 
     interface Listener {
         fun onReady(session: LiveTranslateSession)
@@ -48,6 +56,10 @@ class LiveTranslateSession(
         /** [error] is null when we closed it ourselves. */
         fun onClosed(session: LiveTranslateSession, error: String?, wasReady: Boolean)
     }
+
+    /** Gemini has been told what to do. It hasn't agreed until the session [isReady]. */
+    @Volatile var isAsked = false
+        private set
 
     @Volatile var isReady = false
         private set
@@ -109,10 +121,12 @@ class LiveTranslateSession(
             val voice = JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voiceName))
             generationConfig.put("speechConfig", JSONObject().put("voiceConfig", voice))
         }
+        val transcript = JSONObject()
+        if (hasLanguageHint) transcript.put("languageCodes", JSONArray().put(transcriptLanguage))
         val setup = JSONObject()
             .put("model", "models/${model.id}")
             .put("inputAudioTranscription", JSONObject())
-            .put("outputAudioTranscription", JSONObject())
+            .put("outputAudioTranscription", transcript)
             .put("generationConfig", generationConfig)
         if (!systemInstruction.isNullOrBlank()) {
             setup.put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction))))
@@ -122,6 +136,7 @@ class LiveTranslateSession(
 
     override fun onOpen(webSocket: WebSocket, response: Response) {
         webSocket.send(setupMessage())
+        isAsked = true
     }
 
     // The service sends JSON in binary frames.
@@ -234,7 +249,7 @@ class LiveTranslateSession(
  * each connection after an hour (announced by a GoAway message), so a new session is opened in
  * advance and audio switches over once it is ready. Dropped connections are retried until the
  * internet is back, and speech heard meanwhile is kept for the new one. A model this key can't
- * use is replaced by the next.
+ * use is replaced by the next, and one that has trouble with the language hint gets none.
  * Every method and callback runs on [scope]'s thread, except [sendAudio].
  */
 class LiveTranslator(
@@ -280,6 +295,10 @@ class LiveTranslator(
 
     /** Why the best model can't be used, if it can't. */
     private var unavailable: String? = null
+
+    /** A transcript came although Gemini was told its language: that works. Until then, how much voice came without. */
+    private var hintWorks = false
+    private var unwrittenMs = 0L
     private var everReady = false
     private var readyAt = 0L
 
@@ -383,7 +402,10 @@ class LiveTranslator(
         session.start()
         scope.launch {
             delay(timing.connectWithinMs)
-            if (!session.isReady) session.abort()
+            if (session.isReady) return@launch
+            val isInUse = session === active || session === standby
+            if (isInUse && session.isAsked && session.hasLanguageHint && !hintWorks) dropHint() // It may be why there is no answer.
+            session.abort()
         }
     }
 
@@ -405,6 +427,7 @@ class LiveTranslator(
         if (session === active) {
             everReady = true
             readyAt = clock()
+            unwrittenMs = 0
             events.onConnected()
             if (outdated) {
                 outdated = false
@@ -426,6 +449,12 @@ class LiveTranslator(
             // A replacement is already connecting (after a GoAway): it takes over.
             active = it
             standby = null
+            return
+        }
+        if (session.hasLanguageHint && !hintWorks && !session.unreachable && !NOT_THE_HINT.containsMatchIn(error)) {
+            dropHint() // It may be what Gemini refuses.
+            if (everReady) events.onReconnecting()
+            active = open()
             return
         }
         if (models.size > 1 && !session.unreachable && UNAVAILABLE.containsMatchIn(error)) {
@@ -459,6 +488,21 @@ class LiveTranslator(
         }
     }
 
+    /** From now on, the model finds out by itself in which language it writes down its voice. */
+    private fun dropHint() {
+        models = listOf(models.first().copy(languageHint = false)) + models.drop(1)
+    }
+
+    /** There is a voice, so there should be its transcript: captions without it are worse than wrong letters. */
+    private fun expectTranscript(pcm: ByteArray, sampleRate: Int) {
+        if (!isLoud(pcm)) return
+        unwrittenMs += pcm.size / 2 * 1000L / sampleRate
+        if (unwrittenMs < MAX_UNWRITTEN_MS) return
+        unwrittenMs = 0
+        dropHint()
+        renew()
+    }
+
     private fun handleGoAway(session: LiveTranslateSession) {
         if (session === active && standby == null && !stopped && !paused) standby = open()
     }
@@ -467,10 +511,14 @@ class LiveTranslator(
         override fun onReady(session: LiveTranslateSession) = post { handleReady(session) }
         override fun onInputTranscript(session: LiveTranslateSession, text: String, interim: Boolean, language: String?) =
             post { if (isCurrent(session)) events.onInputTranscript(text, interim, language) }
-        override fun onOutputTranscript(session: LiveTranslateSession, text: String) =
-            post { if (isCurrent(session)) events.onOutputTranscript(text) }
-        override fun onAudio(session: LiveTranslateSession, pcm: ByteArray, sampleRate: Int) =
-            post { if (isCurrent(session)) events.onAudio(pcm, sampleRate) }
+        override fun onOutputTranscript(session: LiveTranslateSession, text: String) = post {
+            if (session.hasLanguageHint) hintWorks = true
+            if (isCurrent(session)) events.onOutputTranscript(text)
+        }
+        override fun onAudio(session: LiveTranslateSession, pcm: ByteArray, sampleRate: Int) = post {
+            if (session === active && session.hasLanguageHint && !hintWorks) expectTranscript(pcm, sampleRate)
+            if (isCurrent(session)) events.onAudio(pcm, sampleRate)
+        }
         override fun onTurnComplete(session: LiveTranslateSession) = post { if (isCurrent(session)) events.onTurnComplete() }
         override fun onInterrupted(session: LiveTranslateSession) = post { if (isCurrent(session)) events.onInterrupted() }
         override fun onGoAway(session: LiveTranslateSession, timeLeftMs: Long) = post { handleGoAway(session) }
@@ -497,6 +545,16 @@ class LiveTranslator(
 
         /** Refusals that concern only this model; quotas are counted per model too. */
         private val UNAVAILABLE = Regex("not found|not supported|not available|quota", RegexOption.IGNORE_CASE)
+
+        /** Refusals that would be the same without the language hint. */
+        private val NOT_THE_HINT = Regex("not found|quota|API key", RegexOption.IGNORE_CASE)
+
+        /** Gemini sends the transcript about when its voice says it: this much voice without any is no coincidence. */
+        private const val MAX_UNWRITTEN_MS = 6_000L
+
+        /** Not just silence or a faint noise, which Gemini also sends. */
+        private fun isLoud(pcm: ByteArray): Boolean =
+            (1 until pcm.size step 2).any { pcm[it].toInt() !in -3..2 } // The higher byte of each 16-bit sample.
 
         fun url(apiKey: String) = "${LiveTranslateSession.ENDPOINT}?key=$apiKey"
 

@@ -100,7 +100,7 @@ class LiveTranslateTest {
         val setup = gemini.next().getJSONObject("setup")
         assertEquals("models/gemini-4-live-translate", setup.getString("model"))
         assertTrue(setup.has("inputAudioTranscription"))
-        assertTrue(setup.has("outputAudioTranscription"))
+        assertEquals("{}", setup.getJSONObject("outputAudioTranscription").toString())
         val config = setup.getJSONObject("generationConfig")
         assertFalse(config.has("speechConfig")) // Imitates each speaker's voice.
         assertEquals("AUDIO", config.getJSONArray("responseModalities").getString(0))
@@ -148,6 +148,19 @@ class LiveTranslateTest {
     }
 
     @Test
+    fun geminiIsToldThatItWritesDownKhmer() {
+        val gemini = connection()
+        val khmer = TargetLanguage.byTag("km")!!
+        val session = LiveTranslateSession(client, url, khmer.live!!, Events(), transcriptLanguage = khmer.transcriptCode)
+        session.start()
+        val setup = gemini.next().getJSONObject("setup")
+        assertEquals("""{"languageCodes":["km-KH"]}""", setup.getJSONObject("outputAudioTranscription").toString())
+        assertEquals("any language can be spoken", "{}", setup.getJSONObject("inputAudioTranscription").toString())
+        assertEquals(listOf("km"), TargetLanguage.ALL.filter { it.transcriptCode != null }.map { it.tag })
+        session.close()
+    }
+
+    @Test
     fun refusedSetupReportsGooglesReason() {
         val gemini = connection()
         val events = Events()
@@ -189,8 +202,9 @@ class LiveTranslateTest {
         fun next(): String = log.poll(5, TimeUnit.SECONDS) ?: error("No event")
     }
 
-    /** The voice asked for by sessions of [manager]. */
+    /** The voice asked for by sessions of [manager], and what they say about the language of the transcript. */
     @Volatile private var voiceName: String? = null
+    @Volatile private var transcriptLanguage: String? = null
 
     private fun manager(
         events: ManagerEvents,
@@ -198,7 +212,7 @@ class LiveTranslateTest {
         canWait: Boolean = false,
     ) = LiveTranslator(
         scope,
-        { listener, model -> LiveTranslateSession(client, url, "km", listener, null, model, voiceName) },
+        { listener, model -> LiveTranslateSession(client, url, "km", listener, null, model, voiceName, transcriptLanguage) },
         events,
         canWait,
         timing,
@@ -215,6 +229,19 @@ class LiveTranslateTest {
         val voice = setup.getJSONObject("generationConfig").optJSONObject("speechConfig")
             ?.getJSONObject("voiceConfig")?.getJSONObject("prebuiltVoiceConfig")?.getString("voiceName")
         return setup.getString("model").removePrefix("models/") to voice
+    }
+
+    /** The model in a setup message, and whether it was told the language of its transcript. */
+    private fun FakeGemini.modelAndHint(): Pair<String, Boolean> {
+        val setup = next().getJSONObject("setup")
+        return setup.getString("model").removePrefix("models/") to setup.getJSONObject("outputAudioTranscription").has("languageCodes")
+    }
+
+    /** A second of Gemini's voice, or of silence with a little noise. */
+    private fun FakeGemini.speaks(loud: Boolean = true) {
+        val pcm = ByteArray(48_000) { i -> if (i % 2 == 0) (i % 200).toByte() else if (loud && i % 40 == 1) 20 else 0 }
+        val data = Base64.getEncoder().encodeToString(pcm)
+        send("""{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$data"}}]}}}""")
     }
 
     /** Audio that can be told apart by its first byte. */
@@ -250,6 +277,158 @@ class LiveTranslateTest {
         assertEquals("gemini-3.5-live-translate-preview" to null, second.setup())
         second.ready()
         assertEquals("connected", events.next())
+        live.stop()
+    }
+
+    @Test
+    fun aRefusedLanguageHintIsLeftOut() {
+        transcriptLanguage = "km-KH"
+        val first = connection()
+        val second = connection()
+        val events = ManagerEvents()
+        val live = manager(events)
+        live.start()
+        assertEquals("gemini-4-live-translate" to true, first.modelAndHint())
+        live.sendAudio(chunk(1))
+        first.socket!!.close(1007, "Language code km-KH is not supported.")
+        assertEquals("gemini-4-live-translate" to false, second.modelAndHint())
+        second.ready()
+        assertEquals("connected", events.next())
+        live.stop()
+    }
+
+    /** Gemini may accept the setup, and refuse only when it has something to write down. */
+    @Test
+    fun aHintThatIsRefusedLaterIsLeftOut() {
+        transcriptLanguage = "km-KH"
+        val first = connection()
+        val second = connection()
+        val events = ManagerEvents()
+        val live = manager(events)
+        live.start()
+        assertEquals("gemini-4-live-translate" to true, first.modelAndHint())
+        first.ready()
+        assertEquals("connected", events.next())
+        first.speaks()
+        assertEquals("audio", events.next())
+        first.socket!!.close(1007, "Request contains an invalid argument.")
+        assertEquals("reconnecting", events.next())
+        assertEquals("gemini-4-live-translate" to false, second.modelAndHint())
+        second.ready()
+        assertEquals("connected", events.next())
+        live.stop()
+    }
+
+    @Test
+    fun withoutAnAnswerTheHintIsLeftOut() {
+        transcriptLanguage = "km-KH"
+        val first = connection()
+        val second = connection()
+        val events = ManagerEvents()
+        val live = manager(events, LiveTranslator.Timing(connectWithinMs = 500, retryDelaysMs = listOf(10)))
+        live.start()
+        assertEquals("gemini-4-live-translate" to true, first.modelAndHint())
+        assertEquals("reconnecting", events.next())
+        assertEquals("gemini-4-live-translate" to false, second.modelAndHint())
+        second.ready()
+        assertEquals("connected", events.next())
+        live.stop()
+    }
+
+    @Test
+    fun aDeadNetworkSaysNothingAboutTheHint() {
+        transcriptLanguage = "km-KH"
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        val second = connection()
+        val events = ManagerEvents()
+        val live = manager(events, LiveTranslator.Timing(connectWithinMs = 500, retryDelaysMs = listOf(10)))
+        live.start()
+        assertEquals("reconnecting", events.next())
+        assertEquals("gemini-4-live-translate" to true, second.modelAndHint())
+        second.ready()
+        assertEquals("connected", events.next())
+        live.stop()
+    }
+
+    @Test
+    fun aRefusalThatHasNothingToDoWithTheHintIsShown() {
+        transcriptLanguage = "km-KH"
+        val first = connection()
+        val second = connection()
+        val third = connection()
+        val fourth = connection()
+        val events = ManagerEvents()
+        val live = manager(events)
+        live.start()
+        assertEquals("gemini-4-live-translate" to true, first.modelAndHint())
+        first.socket!!.close(1008, "models/gemini-4-live-translate is not found for API version v1beta")
+        // The next model gets the hint too, and may refuse it.
+        assertEquals("gemini-3.5-live-translate-preview" to true, second.modelAndHint())
+        second.socket!!.close(1007, "Request contains an invalid argument.")
+        assertEquals("gemini-3.5-live-translate-preview" to false, third.modelAndHint())
+        third.socket!!.close(1007, "Request contains an invalid argument.")
+        assertEquals("fatal:models/gemini-4-live-translate is not found for API version v1beta", events.next())
+
+        onScope { manager(events).start() }
+        assertEquals("gemini-4-live-translate" to true, fourth.modelAndHint())
+        fourth.socket!!.close(1007, "API key not valid. Please pass a valid API key.")
+        assertEquals("no other try with a wrong key", "fatal:API key not valid. Please pass a valid API key.", events.next())
+    }
+
+    @Test
+    fun voiceWithoutTranscriptEndsTheHint() {
+        transcriptLanguage = "km-KH"
+        val first = connection()
+        val events = ManagerEvents()
+        val live = manager(events)
+        live.start()
+        assertEquals("gemini-4-live-translate" to true, first.modelAndHint())
+        first.ready()
+        assertEquals("connected", events.next())
+        repeat(10) { first.speaks(loud = false) } // Between sentences.
+        repeat(5) { first.speaks() }
+        repeat(15) { assertEquals("audio", events.next()) }
+        assertEquals(1, server.requestCount)
+
+        val second = connection()
+        first.speaks()
+        assertEquals("gemini-4-live-translate" to false, second.modelAndHint())
+        assertEquals("audio", events.next())
+        first.speaks()
+        assertEquals("the old connection goes on meanwhile", "audio", events.next())
+        second.ready()
+        assertEquals("connected", events.next())
+        second.speaks()
+        second.says("សួស្តី")
+        assertEquals(listOf("audio", "output:សួស្តី"), List(2) { events.next() })
+        live.stop()
+    }
+
+    @Test
+    fun aHintThatWorksIsKept() {
+        transcriptLanguage = "km-KH"
+        val first = connection()
+        val events = ManagerEvents()
+        val live = manager(events, LiveTranslator.Timing(retryDelaysMs = listOf(10)))
+        live.start()
+        first.modelAndHint()
+        first.ready()
+        assertEquals("connected", events.next())
+        first.says("សួស្តី")
+        assertEquals("output:សួស្តី", events.next())
+        repeat(10) { first.speaks() }
+        repeat(10) { assertEquals("audio", events.next()) }
+        assertEquals(1, server.requestCount)
+
+        // Whatever Gemini refuses later, it isn't the hint.
+        val second = connection()
+        val third = connection()
+        first.socket!!.close(1011, "Internal error")
+        assertEquals("reconnecting", events.next())
+        assertEquals("gemini-4-live-translate" to true, second.modelAndHint())
+        second.socket!!.close(1007, "Request contains an invalid argument.")
+        assertEquals("reconnecting", events.next())
+        assertEquals("gemini-4-live-translate" to true, third.modelAndHint())
         live.stop()
     }
 

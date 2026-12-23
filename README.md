@@ -15,7 +15,7 @@ Pick one under **Translation engine**:
 | Voice in headphones | Phone's text-to-speech voice | Phone's voice, or Gemini's natural voice if you turn it on | Gemini's natural voice, close to real time |
 | Needs | One-time model downloads | Internet + Gemini API key | Internet + Gemini API key |
 | Without internet | Works | The phone goes on by itself, once it has the models | The phone goes on by itself, once it has the models |
-| What leaves the phone | Nothing that is said | Caption text | The audio |
+| What leaves the phone | Nothing that is said | Caption text | The audio, and Khmer captions with [wrong letters](#translation-quality) |
 
 ```
 Offline / Gemini:  audio ─▶ Vosk ─▶ TranslationPipeline ─▶ ML Kit / NLLB / Gemini ─▶ overlay
@@ -302,6 +302,15 @@ button (it plays Gemini's voice when that is on). Speech Services by Google incl
   busy to listen waits up to 5 s to be recognized.
 - **Sentence clean-up**: finished sentences get a capital letter and end punctuation before
   translation.
+- **Khmer without Thai letters**: Gemini Live writes down what its own voice says, and sometimes
+  takes Khmer for Thai. The app tells it that the voice speaks Khmer (`km-KH`); as Google calls
+  that a hint and not a guarantee, it also checks the captions. Thai and Lao letters are replaced
+  by Khmer ones at once, which makes many words right that the languages share (ប្រទេស, ពេល, រៀន),
+  and the others look about as they sound. A second or so later the sentence appears as Gemini's
+  text model spells it, and the transcript gets the same correction. Only sentences with such
+  letters are sent there, together with what was just said, and at most 12 a minute. If the key's
+  limit is used up, the replaced letters stay. Translations of the Gemini engine are checked in
+  the same way. The Offline engine's model can't write Thai letters into Khmer.
 - **Chinese and Japanese**: the word spaces that speech recognition inserts are removed.
 - **Offline Khmer**: the model's space after every word is replaced by invisible joiners, so it
   reads like normal Khmer. Decoding loops are cut. The sentence still being spoken is translated
@@ -399,6 +408,8 @@ The settings screen shows the right command under **Audio source**; tap it to co
 - **Gemini Live connections** last up to an hour (`gemini-4-live-translate`). The app opens the
   next one before the old one ends. Keys that can't use that model get the older
   `gemini-3.5-live-translate-preview`.
+- **Khmer captions in Gemini Live** are what Gemini understood of its own voice. The app notices
+  words in the wrong letters, but not a word that is written in Khmer and still wrong.
 - **Without internet** translations are as good as the Offline engine's, not Gemini's. In Gemini
   Live, the phone knows only the 25 spoken languages of the Offline engine, so it can't take over
   for others (Khmer speech, for example). A download that ends while captions run counts from the
@@ -429,6 +440,8 @@ The settings screen shows the right command under **Audio source**; tap it to co
 | `TextTranslator` | ML Kit, Gemini and offline-Khmer translators |
 | `SpeechToText` | Vosk speech recognition: captured sound → words and who said them |
 | `LiveTranslate` | Gemini Live Translate WebSocket session and reconnecting manager |
+| `KhmerSpelling` | Gemini Live's Khmer captions without Thai letters: which sentences are corrected when; `KhmerCorrector` asks Gemini's text model |
+| `KhmerLetters` | Khmer letters for Thai and Lao ones |
 | `BackupTranslator` | Gemini engine without internet: the phone translates until Gemini answers again |
 | `LiveBackup` | Gemini Live without internet: who gets the sound, and what the phone still has to hear |
 | `Connection` | Whether the phone has a working connection, and when it switches to another network |

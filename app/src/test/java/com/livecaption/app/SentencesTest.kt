@@ -54,6 +54,23 @@ class SentencesTest {
     }
 
     @Test
+    fun aBetterSpellingShowsEverywhere() {
+        val better = mutableMapOf<String, String>()
+        val b = SentenceBuffer(spelled = { text -> better[text] ?: text }) { 0L }
+        b.append("Helo. Wrld")
+        assertEquals("Helo. Wrld", b.snapshot().continuous().text)
+        better["Helo."] = "Hello."
+        better["Wrld"] = "World"
+        b.setPending("agan")
+        better["agan"] = "again"
+        val s = b.snapshot()
+        assertEquals("Hello. World again", s.continuous().text)
+        assertEquals("again", s.current.substring(s.pendingStart))
+        b.append(" and on.") // The sentence is another one now.
+        assertEquals("Hello. Wrld and on.", b.snapshot().continuous().text)
+    }
+
+    @Test
     fun committedTranslationsAreSplitAndOnlyRecentOnesKept() {
         val b = SentenceBuffer(maxSentences = 3) { 0L }
         b.commit("One. Two.")

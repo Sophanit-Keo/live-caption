@@ -6,8 +6,13 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import java.io.IOException
 
 /** The phone's way to the internet, as far as Android knows. */
 data class Connection(
@@ -30,7 +35,29 @@ data class Connection(
 
     companion object {
         val NONE = Connection(State.NONE)
+
+        /** How it is at this moment. */
+        fun of(context: Context): Connection = ConnectionWatch(context).connection.value
     }
+}
+
+/** Android needs a few seconds to find out whether a new network reaches the internet. */
+private const val CHECKING_MS = 15_000L
+
+/**
+ * Does [work] that would wait for the internet, however long that takes. This gives up instead, with
+ * [message], if there isn't any or it stays away.
+ */
+suspend fun <T> StateFlow<Connection>.whileWorking(message: String, work: suspend () -> T): T = coroutineScope {
+    if (!value.exists) throw IOException(message)
+    val watching = launch {
+        collectLatest { now ->
+            if (now.state == Connection.State.WORKING) return@collectLatest
+            delay(CHECKING_MS)
+            throw IOException(message)
+        }
+    }
+    work().also { watching.cancel() }
 }
 
 /** Follows the phone's connection between [start] and [stop]. */

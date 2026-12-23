@@ -13,9 +13,11 @@
     <string name="api_key_hint">Create a free key at aistudio.google.com/apikey. Free keys have per-minute and per-day limits.</string>
 
     <string name="spoken_language">Spoken language</string>
+    <string name="spoken_language_others">Only Gemini Live understands other languages, like Khmer: it recognizes 70+ by itself.</string>
     <string name="spoken_language_auto">Detected automatically by Gemini Live (70+ languages, including Khmer).</string>
     <string name="translate_to">Translate to</string>
     <string name="no_translation">No translation (captions only)</string>
+    <string name="target_missing">This engine can\'t translate into %1$s. Your choice comes back when you use one that can.</string>
     <string name="khmer_offline_hint">Works without internet after a one-time 650 MB download (use Wi-Fi). Less accurate than Gemini. Uses about 600 MB of memory while captions run.</string>
 
     <string name="offline_backup">Keep translating without internet</string>
@@ -109,7 +111,7 @@
     <string name="tile_already_added">The \"Live captions\" button is already in Quick Settings.</string>
 
     <string name="status_idle">Ready. Models download on first use; the Offline engine then works without internet.</string>
-    <string name="status_running">Captions are running. Switch to any app.</string>
+    <string name="status_running">Captions are running. Switch to any app. To change the language, tap the captions.</string>
     <string name="status_downloading_speech">Downloading speech model… %1$d%%</string>
     <string name="status_unpacking_speech">Unpacking speech model…</string>
     <string name="status_loading_speech">Loading speech model…</string>
@@ -126,8 +128,6 @@
     <string name="need_mic_permission">Audio recording permission is required to transcribe speech.</string>
     <string name="need_overlay_permission">Allow \"Display over other apps\" so captions can float on top, then tap Start again.</string>
     <string name="need_api_key">Enter your Gemini API key to use Gemini.</string>
-    <string name="live_needs_target">Choose a language for Gemini Live to translate into.</string>
-    <string name="engine_unsupported_language">This engine can\'t translate into the selected language. Pick another language or engine.</string>
     <string name="capture_denied">Screen/audio capture was not allowed.</string>
     <string name="audio_open_failed">Could not open the audio source.</string>
     <string name="rate_limited">Gemini\'s rate limit was reached. Translation pauses briefly, then catches up.</string>
@@ -154,6 +154,12 @@
     <string name="voice_turn_off">Turn off spoken translation</string>
     <string name="voice_waiting_headphones">Spoken translation: connect headphones</string>
 
+    <string name="switch_failed">Couldn\'t change to %1$s: %2$s</string>
+    <string name="control_spoken_language">Spoken language: %1$s</string>
+    <string name="control_target_language">Translated into %1$s</string>
+    <string name="control_no_translation">No translation</string>
+    <string name="control_close_list">Close the list</string>
+    <string name="size_mb">%1$d MB</string>
     <string name="control_pause">Pause</string>
     <string name="control_resume">Resume</string>
     <string name="control_original">Show or hide the original text</string>

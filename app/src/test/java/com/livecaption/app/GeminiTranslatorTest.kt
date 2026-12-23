@@ -272,7 +272,42 @@ class GeminiTranslatorTest {
         assertTrue(instruction, instruction.contains("Keep these untranslated and spelled like this: \"Kubernetes\"."))
         val user = body.getJSONArray("contents").getJSONObject(0).getJSONArray("parts").getJSONObject(0).getString("text")
         assertEquals("The speaker sounds like a woman.\nTranslate this caption:\nyes", user)
-        assertEquals("", TranslationStyle().rules())
+        assertEquals("", TranslationStyle().rules("Khmer"))
+    }
+
+    /** They stay the same when the user changes the language, so they may be in the one from before. */
+    @Test
+    fun theUsersWordsFitAnyLanguage() {
+        val style = TranslationStyle(terms = TranslationStyle.parseTerms("boss = លោកនាយក\nVercel = Vercel\nAngkor Wat"))
+        val khmer = style.rules("Khmer")
+        assertTrue(khmer, khmer.startsWith("Always translate \"boss\" as \"លោកនាយក\". "))
+        assertTrue(khmer, khmer.contains("a word of another language, use the Khmer word for it instead."))
+        assertTrue(khmer, khmer.endsWith("Keep these untranslated and spelled like this: \"Vercel\", \"Angkor Wat\"."))
+        assertTrue(style.rules("Thai").contains("use the Thai word for it instead."))
+        val names = TranslationStyle(terms = TranslationStyle.parseTerms("Angkor Wat"))
+        assertEquals("Keep these untranslated and spelled like this: \"Angkor Wat\".", names.rules("Thai"))
+    }
+
+    @Test
+    fun theNextLanguageKnowsAllAboutTheKey() = runBlocking {
+        val key = GeminiTranslator.Key()
+        fun into(tag: String) = GeminiTranslator(
+            "my-key", "English (US)", TargetLanguage(tag, tag, tag), server.url("/").toString().trimEnd('/'), key = key,
+        ) { now }
+        val khmer = into("km")
+        assertFalse(key.isChecked)
+        server.enqueue(reply("សួស្តី"))
+        khmer.prepare {}
+        assertTrue(key.isChecked)
+        server.enqueue(error(429, "Quota exceeded").setHeader("Retry-After", "20"))
+        server.enqueue(reply("ពីរ"))
+        khmer.translate("two")
+        repeat(3) { takeJson() }
+
+        now = 10_000 // The first model still rests, whatever the language.
+        server.enqueue(reply("สาม"))
+        assertEquals("สาม", into("th").translate("three"))
+        assertTrue(takeJson().first.contains("gemini-flash-latest"))
     }
 
     @Test

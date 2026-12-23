@@ -28,6 +28,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
@@ -81,8 +82,10 @@ class AppScreenTest {
     @Test
     fun eachEngineShowsItsOwnOptions() {
         val offline = settings(TranslationEngine.OFFLINE)
-        for (id in listOf(R.id.tone, R.id.terms, R.id.naturalVoice, R.id.voiceChoice, R.id.voiceBoost)) assertFalse(offline.shows(id))
-        assertTrue(offline.shows(R.id.offlineKhmerHint))
+        for (id in listOf(R.id.tone, R.id.terms, R.id.naturalVoice, R.id.voiceChoice, R.id.voiceBoost, R.id.sourceAuto)) {
+            assertFalse(offline.shows(id))
+        }
+        for (id in listOf(R.id.sourceLanguage, R.id.sourceOthers, R.id.offlineKhmerHint)) assertTrue(offline.shows(id))
 
         val gemini = settings(TranslationEngine.GEMINI)
         for (id in listOf(R.id.tone, R.id.terms, R.id.naturalVoice)) assertTrue(gemini.shows(id))
@@ -92,8 +95,8 @@ class AppScreenTest {
         for (id in listOf(R.id.voiceChoice, R.id.voiceBoost, R.id.testVoice)) assertTrue(gemini.shows(id))
 
         val live = settings(TranslationEngine.LIVE)
-        for (id in listOf(R.id.tone, R.id.terms, R.id.voiceChoice, R.id.voiceBoost)) assertTrue(live.shows(id))
-        assertFalse(live.shows(R.id.naturalVoice))
+        for (id in listOf(R.id.tone, R.id.terms, R.id.voiceChoice, R.id.voiceBoost, R.id.sourceAuto)) assertTrue(live.shows(id))
+        for (id in listOf(R.id.naturalVoice, R.id.sourceLanguage, R.id.sourceOthers)) assertFalse(live.shows(id))
     }
 
     @Test
@@ -121,6 +124,89 @@ class AppScreenTest {
             assertFalse(screen.findViewById<View>(id).isEnabled)
         }
         for (id in listOf(R.id.naturalVoice, R.id.voiceMan)) assertTrue(screen.findViewById<View>(id).isEnabled)
+    }
+
+    private fun Activity.chosen(list: Int) = findViewById<Spinner>(list).selectedItem.toString()
+
+    private fun Activity.choose(list: Int, name: String) {
+        val spinner = findViewById<Spinner>(list)
+        spinner.setSelection((0 until spinner.count).first { spinner.getItemAtPosition(it).toString().startsWith(name) })
+        layout()
+        idle()
+    }
+
+    /** The lists are sorted by name, so in another phone language everything is in another place. */
+    @Test
+    fun theChosenLanguageSurvivesAnotherPhoneLanguage() {
+        prefs.targetTag = TargetLanguage.KHMER
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        idle()
+        assertEquals("Khmer", controller.get().chosen(R.id.targetLanguage))
+        RuntimeEnvironment.setQualifiers("+fr")
+        controller.recreate()
+        controller.get().layout()
+        idle()
+        assertEquals("Khmer", controller.get().chosen(R.id.targetLanguage))
+        assertEquals(TargetLanguage.KHMER, prefs.targetTag)
+    }
+
+    @Test
+    fun anEngineWithoutTheLanguageDoesNotForgetIt() {
+        val screen = settings(TranslationEngine.GEMINI, "my")
+        assertEquals("Burmese", screen.chosen(R.id.targetLanguage))
+        assertFalse(screen.shows(R.id.targetMissing))
+
+        fun use(engine: Int) {
+            screen.findViewById<View>(engine).performClick()
+            screen.layout()
+            idle()
+        }
+        use(R.id.engineOffline)
+        assertEquals("No translation (captions only)", screen.chosen(R.id.targetLanguage))
+        assertTrue(screen.shows(R.id.targetMissing))
+        assertNull(prefs.languages.target)
+        use(R.id.engineGemini)
+        assertEquals("Burmese", screen.chosen(R.id.targetLanguage))
+        assertFalse(screen.shows(R.id.targetMissing))
+
+        use(R.id.engineOffline)
+        screen.choose(R.id.targetLanguage, "Thai")
+        assertFalse(screen.shows(R.id.targetMissing))
+        use(R.id.engineGemini)
+        assertEquals("Thai", screen.chosen(R.id.targetLanguage))
+    }
+
+    @Test
+    fun geminiLiveTranslatesIntoKhmerUntilSomethingElseIsChosen() {
+        val screen = settings(TranslationEngine.LIVE, target = "")
+        assertEquals("Khmer", screen.chosen(R.id.targetLanguage))
+        assertEquals(TargetLanguage.KHMER, prefs.languages.target?.tag)
+        screen.findViewById<View>(R.id.engineOffline).performClick()
+        screen.layout()
+        idle()
+        assertEquals("No translation (captions only)", screen.chosen(R.id.targetLanguage))
+    }
+
+    @Test
+    fun languagesCanChangeWhileCaptionsRun() {
+        val screen = settings(TranslationEngine.OFFLINE)
+        CaptionState.status.value = CaptionStatus.Running
+        idle()
+        for (id in listOf(R.id.sourceLanguage, R.id.targetLanguage, R.id.backupLanguage)) {
+            assertTrue(screen.findViewById<View>(id).isEnabled)
+        }
+        screen.choose(R.id.targetLanguage, "Thai")
+        screen.choose(R.id.sourceLanguage, "French")
+        assertEquals("th", prefs.targetTag)
+        assertEquals("fr", prefs.languages.spoken.translateTag)
+        assertEquals(listOf("th", TargetLanguage.KHMER), prefs.recentTargets)
+
+        // Changed on the captions' toolbar, which floats above this screen.
+        prefs.targetTag = "de"
+        screen.layout()
+        idle()
+        assertEquals("German", screen.chosen(R.id.targetLanguage))
+        assertEquals("de", prefs.targetTag)
     }
 
     private fun Activity.textOf(id: Int) = findViewById<TextView>(id).text.toString()

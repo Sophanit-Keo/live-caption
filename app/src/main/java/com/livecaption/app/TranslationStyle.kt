@@ -19,18 +19,21 @@ data class TranslationStyle(
     val tone: Tone = Tone.NATURAL,
     val terms: List<Term> = emptyList(),
 ) {
-    /** The tone and the user's own words as instructions for an interpreter; empty if there are none. */
-    fun rules(): String = buildList {
+    /**
+     * The tone and the user's own words as instructions for an interpreter into [targetName]; empty
+     * if there are none. The words may have been written for another language than that.
+     */
+    fun rules(targetName: String): String = buildList {
         when (tone) {
             Tone.NATURAL -> Unit
             Tone.POLITE -> add("Use polite, formal language, as when speaking to an audience or to elders.")
             Tone.CASUAL -> add("Use casual, friendly language, as between close friends.")
         }
-        val fixed = terms.filter { it.translation != null }
+        val (kept, fixed) = terms.partition { it.translation == null || it.translation == it.source }
         if (fixed.isNotEmpty()) {
             add(fixed.joinToString(", ", "Always translate ", ".") { "\"${it.source}\" as \"${it.translation}\"" })
+            add("If such a translation is a word of another language, use the $targetName word for it instead.")
         }
-        val kept = terms.filter { it.translation == null }
         if (kept.isNotEmpty()) {
             add(kept.joinToString(", ", "Keep these untranslated and spelled like this: ", ".") { "\"${it.source}\"" })
         }

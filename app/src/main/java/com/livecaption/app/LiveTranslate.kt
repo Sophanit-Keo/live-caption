@@ -506,7 +506,7 @@ class LiveTranslator(
          */
         fun instructionFor(style: TranslationStyle, targetName: String): String? {
             val topic = style.topic.trim()
-            val rules = style.rules()
+            val rules = style.rules(targetName)
             if (topic.isEmpty() && rules.isEmpty()) return null
             return buildString {
                 if (topic.isNotEmpty()) append("The audio is from: $topic. ")

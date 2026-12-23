@@ -2,10 +2,11 @@ package com.livecaption.app
 
 import android.content.Context
 import kotlinx.coroutines.delay
+import org.vosk.SpeakerModel
 import java.io.IOException
 
-/** The models that translate speech on the phone, without internet. */
-class OfflineModels(private val context: Context) {
+/** The models that translate speech on the phone, without internet. (Tests put others in their place.) */
+open class OfflineModels(private val context: Context) {
 
     /** Something to download once. */
     class Model(
@@ -16,7 +17,7 @@ class OfflineModels(private val context: Context) {
     )
 
     /** What it takes to translate text from [source]'s language into [target]; null if the phone can't. */
-    fun forText(source: SpeechLanguage, target: TargetLanguage): List<Model>? = when {
+    open fun forText(source: SpeechLanguage, target: TargetLanguage): List<Model>? = when {
         source.translateTag == target.tag -> null
         target.tag == TargetLanguage.KHMER -> listOf(
             Model(
@@ -26,7 +27,7 @@ class OfflineModels(private val context: Context) {
             ),
         )
         target.mlKit != null -> listOf(source.translateTag, target.mlKit).filter { it != MlKitTranslator.BUILT_IN }.map { tag ->
-            Model(MlKitTranslator.SIZE_MB, { MlKitTranslator.isInstalled(tag) }, { MlKitTranslator.download(tag) })
+            Model(MlKitTranslator.SIZE_MB, { MlKitTranslator.isInstalled(tag) }, { MlKitTranslator.download(context, tag) })
         }
         else -> null
     }
@@ -37,8 +38,17 @@ class OfflineModels(private val context: Context) {
         return forText(source, target)?.let { listOf(speech) + it }
     }
 
+    /** Downloads what it takes to recognize [language], unless it is there; [onProgress] is as for [ModelManager.ensure]. */
+    open suspend fun fetchSpeech(language: SpeechLanguage, onProgress: (Int) -> Unit) {
+        ModelManager.ensure(context, language, onProgress)
+    }
+
+    /** Recognizes [language], and tells speakers apart with the model [speakers], if given. */
+    open suspend fun speech(language: SpeechLanguage, speakers: SpeakerModel? = null): SpeechToText =
+        VoskSpeech.open(ModelManager.ensure(context, language) {}, speakers)
+
     /** Translates from [source]'s language into [target] with these models. */
-    fun translator(source: SpeechLanguage, target: TargetLanguage): TextTranslator =
+    open fun translator(source: SpeechLanguage, target: TargetLanguage): TextTranslator =
         if (target.tag == TargetLanguage.KHMER) OfflineKhmerTranslator(context, source.translateTag)
         else MlKitTranslator(context, source.translateTag, target.mlKit!!)
 

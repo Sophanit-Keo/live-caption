@@ -23,14 +23,53 @@ class Prefs(context: Context) {
         }
     }
 
+    /** The language that is spoken: a [SpeechLanguage.modelName]. */
     var sourceModel: String
         get() = sp.getString("sourceModel", null) ?: SpeechLanguage.ALL[0].modelName
-        set(v) = sp.edit { putString("sourceModel", v) }
+        set(v) = chooseLanguages(v, targetTag)
 
-    /** Target language tag (see [TargetLanguage.tag]), or empty for captions without translation. */
+    /**
+     * The language that the user wants translations in (see [TargetLanguage.tag]), or empty for captions
+     * without translation. Not every engine has it: [target] is what the chosen one does.
+     */
     var targetTag: String
         get() = sp.getString("targetTag", "") ?: ""
-        set(v) = sp.edit { putString("targetTag", v) }
+        set(v) = chooseLanguages(sourceModel, v)
+
+    /** Changes both together, so that nobody gets to see one old and one new. */
+    fun chooseLanguages(source: String, target: String) {
+        fun newestFirst(new: String, old: String, before: List<String>) =
+            (listOf(new, old) + before).filter { it.isNotEmpty() }.distinct().take(MAX_RECENT).joinToString(",")
+        val oldSource = sourceModel
+        val oldTarget = targetTag
+        sp.edit {
+            if (source != oldSource) {
+                putString("sourceModel", source)
+                putString("recentSources", newestFirst(source, oldSource, recentSources))
+            }
+            if (target != oldTarget) {
+                putString("targetTag", target)
+                putString("recentTargets", newestFirst(target, oldTarget, recentTargets))
+            }
+        }
+    }
+
+    /** The languages chosen last, newest first: the user often goes back and forth between a few. */
+    val recentSources: List<String> get() = recent("recentSources")
+    val recentTargets: List<String> get() = recent("recentTargets")
+
+    private fun recent(key: String) = sp.getString(key, null)?.split(',').orEmpty()
+
+    /** What the chosen engine translates into; null for captions without translation. */
+    val target: TargetLanguage? get() = TargetLanguage.chosen(targetTag, engine)
+
+    /** The languages of captions with the chosen engine. */
+    val languages: LanguagePair
+        get() {
+            val spoken = SpeechLanguage.byModelName(sourceModel)
+            // Translating into the spoken language is pointless. Gemini Live finds out by itself what is spoken.
+            return LanguagePair(spoken, target?.takeIf { engine == TranslationEngine.LIVE || it.tag != spoken.translateTag })
+        }
 
     var engine: TranslationEngine
         get() = TranslationEngine.fromName(sp.getString("engine", null))
@@ -175,6 +214,10 @@ class Prefs(context: Context) {
     companion object {
         const val MIN_TEXT_SP = 12f
         const val MAX_TEXT_SP = 40f
+        private const val MAX_RECENT = 4
+
+        /** The languages; running captions change to them at once. */
+        val LANGUAGE_KEYS = setOf("sourceModel", "targetTag")
 
         /** Settings that change how captions look; applied to running captions at once. */
         val APPEARANCE_KEYS =

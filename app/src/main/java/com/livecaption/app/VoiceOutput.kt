@@ -18,11 +18,12 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
@@ -344,17 +345,20 @@ object PhoneVoices {
 
     /**
      * Sets the language and the best voice for it. An engine that has only just been started can
-     * take seconds to answer: the main thread doesn't wait for that, captions may be running.
+     * take seconds to answer, and can't be interrupted. The main thread doesn't wait for that, and
+     * neither does anybody who doesn't want the voice any more: captions may be running.
      */
-    private suspend fun setUp(tts: TextToSpeech, locale: Locale): Int =
+    private suspend fun setUp(tts: TextToSpeech, locale: Locale): Int {
+        val answer = CoroutineScope(Dispatchers.IO).async {
+            tts.setLanguage(locale).also { if (it >= TextToSpeech.LANG_AVAILABLE) pickBestVoice(tts, locale) }
+        }
         try {
-            withContext(Dispatchers.IO) {
-                tts.setLanguage(locale).also { if (it >= TextToSpeech.LANG_AVAILABLE) pickBestVoice(tts, locale) }
-            }
+            return answer.await()
         } catch (e: CancellationException) {
-            tts.shutdown() // Nobody is waiting for it any more.
+            answer.invokeOnCompletion { tts.shutdown() } // Not before that: it would wait for the engine as well.
             throw e
         }
+    }
 
     /**
      * Prefers a voice that is installed on the phone (no network delay before each
@@ -389,7 +393,7 @@ object PhoneVoices {
             val listener = TextToSpeech.OnInitListener { result ->
                 status = result
                 val tts = created ?: return@OnInitListener // Reported during construction: handled below.
-                if (result == TextToSpeech.SUCCESS) cont.resume(tts) else {
+                if (result == TextToSpeech.SUCCESS) cont.resume(tts) { _, unwanted, _ -> unwanted.shutdown() } else {
                     tts.shutdown()
                     cont.resume(null)
                 }
@@ -397,7 +401,7 @@ object PhoneVoices {
             val tts = TextToSpeech(context.applicationContext, listener, engine)
             created = tts
             status?.let { result ->
-                if (result == TextToSpeech.SUCCESS) cont.resume(tts) else {
+                if (result == TextToSpeech.SUCCESS) cont.resume(tts) { _, unwanted, _ -> unwanted.shutdown() } else {
                     tts.shutdown()
                     cont.resume(null)
                 }

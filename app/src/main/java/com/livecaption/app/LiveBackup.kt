@@ -268,9 +268,8 @@ class SpokenLanguage {
 
     /** Gemini recognized [text] as this language ([code] as in "en" or "pt-BR"). */
     fun heard(code: String, text: String) {
-        val language = code.substringBefore('-').lowercase()
         weights.replaceAll { _, weight -> weight * FADE }
-        weights.merge(ALIASES[language] ?: language, text.trim().length.toDouble(), Double::plus)
+        weights.merge(languageOf(code), text.trim().length.toDouble(), Double::plus)
     }
 
     /** As in [SpeechLanguage.translateTag]; null if Gemini hasn't said. */
@@ -279,6 +278,5 @@ class SpokenLanguage {
     private companion object {
         /** A few words that sound like another language change nothing; the tenth piece of text does. */
         const val FADE = 0.9
-        val ALIASES = mapOf("cmn" to "zh")
     }
 }

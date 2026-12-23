@@ -10,7 +10,7 @@ Pick one under **Translation engine**:
 | | Offline | Gemini | Gemini Live |
 | --- | --- | --- | --- |
 | How | Vosk speech-to-text → ML Kit (or NLLB for Khmer) | Vosk speech-to-text → Gemini text translation | Audio → Gemini 4 Live Translate → translated speech + captions |
-| Spoken languages | 25 (chosen up front) | 25 (chosen up front) | 70+, detected automatically (Khmer included) |
+| Spoken languages | 25 (you choose which) | 25 (you choose which) | 70+, detected automatically (Khmer included) |
 | Target languages | ~59 + Khmer | ~59 + Khmer + Live languages | 78 (Khmer included) |
 | Voice in headphones | Phone's text-to-speech voice | Phone's voice, or Gemini's natural voice if you turn it on | Gemini's natural voice, close to real time |
 | Needs | One-time model downloads | Internet + Gemini API key | Internet + Gemini API key |
@@ -39,6 +39,31 @@ The app leaves it out, and `ManifestTest` fails if an update of the library brin
 | Helping Gemini translate | Choosing its voice |
 | --- | --- |
 | ![Gemini settings: topic, tone and your own words](docs/screenshots/gemini-settings.png) | ![Gemini's natural voice](docs/screenshots/gemini-voice.png) |
+
+## Changing the language
+
+Tap the floating subtitles, then tap a language above the toolbar: on the left what is spoken, on
+the right what it is translated into. The languages you used last come first. The two lists in
+the app's settings do the same, also while captions run.
+
+| Tap the subtitles, then a language | Pick another one |
+| --- | --- |
+| ![The languages above the toolbar](docs/screenshots/overlay-controls.png) | ![The list of languages](docs/screenshots/language-list.png) |
+
+- **Captions don't stop**: they go on as they are until the new language is ready, which can take
+  a download; a line above the subtitles shows how far it is. As the sound isn't interrupted
+  either, Android doesn't ask again whether it may be captured.
+- **The last sentence comes along**: if it is still on the screen, or still being translated, it
+  appears in the new language (Offline and Gemini).
+- **If a language can't be used**, for example because its download needs internet, a message
+  says why, and the captions stay in the old one.
+- **Gemini Live** finds out by itself what is spoken, so there is only one language to choose.
+  The connection for the new one opens while the old one still works, and both hear the same.
+  Speech that is already in the language you translate into is shown as it is, because Gemini has
+  nothing to say about it.
+- **Not every engine has every language**: Burmese, for example, needs Gemini. The settings say
+  so when an engine doesn't have yours, and keep it for the next one that does.
+- The **engine** and the **audio source** can only be changed while no captions run.
 
 ## When the internet drops
 
@@ -85,6 +110,7 @@ Tap the floating subtitles for a toolbar; it hides again after a few seconds:
 
 | Button | Does |
 | --- | --- |
+| English ▾ → Khmer ▾ | [Change the language](#changing-the-language) that is spoken, or the one it is translated into |
 | ⏸ / ▶ | Pause or resume (pausing finishes the sentence in progress first) |
 | 🔊 | Voice on / off (a headphone icon means it is waiting for headphones) |
 | A− / A+ | Smaller / bigger text |
@@ -113,6 +139,8 @@ Tap the floating subtitles for a toolbar; it hides again after a few seconds:
 - **Status dot:** grey when listening, pulsing green when the translation is being spoken,
   amber when connecting, dark when paused. A crossed-out cloud in the same colours means that the
   phone translates because Gemini can't be reached.
+- **Messages:** what there is to say about the captions (a lost connection, a language that can't
+  be used) appears above them for a few seconds.
 - **Notification:** has Pause/Resume, Unlock (when locked) and Stop.
 
 In settings, the **Subtitles** section has a live preview with style, text size, background,
@@ -171,7 +199,8 @@ do worse.
 ## Transcripts and summaries
 
 While captions run, every finished line (original, translation and time) is saved on the phone,
-one file per session. Turn this off under **Transcripts and summaries** in settings.
+one file per session. Changing the language starts a new one. Turn this off under **Transcripts
+and summaries** in settings.
 
 | Saved sessions | A transcript with its summary |
 | --- | --- |
@@ -304,9 +333,9 @@ Requires JDK 17+ and the Android SDK (platform 36).
 Every push also builds the APK in GitHub Actions (see the run's **Artifacts**).
 
 `./gradlew testDebugUnitTest -Pscreenshots` also tests the settings, the Quick Settings button,
-the phone's voice and the transcript screen, and renders pictures of the UI to
-`app/build/screenshots/`, with Robolectric (it downloads Robolectric's Android runtime,
-~200 MB, so it is off by default).
+running captions that change their language, the phone's voice and the transcript screen, and
+renders pictures of the UI to `app/build/screenshots/`, with Robolectric (it downloads
+Robolectric's Android runtime, ~200 MB, so it is off by default).
 
 `NllbModelTest` runs the real offline Khmer model on a desktop JVM when `NLLB_DIR` points at a
 folder with `tokenizer.json` and the two `.onnx` files; it is skipped otherwise. The Gemini
@@ -319,11 +348,12 @@ real voiceprints when `SPEAKERS_DATA` points at a file of exported voiceprints
 
 ## Use
 
-1. Pick the engine, the language to translate to, and the audio source. With a Gemini engine, tap
+1. Pick the engine, the languages, and the audio source. With a Gemini engine, tap
    **Download** once if captions should [go on without internet](#when-the-internet-drops).
 2. Tap **Start captions** and grant: microphone/audio recording, "Display over other apps",
    and (for device audio) the screen-capture prompt.
-3. Switch to any app. Drag the caption box up or down; tap ✕ or the notification to stop.
+3. Switch to any app. Drag the caption box up or down; tap it for its buttons and to
+   [change the language](#changing-the-language); tap ✕ or the notification to stop.
 
 **Quick Settings button**: tap **Add a Quick Settings button** at the bottom of the settings
 screen. Afterwards you can start captions with your saved settings from any app, by swiping
@@ -358,18 +388,21 @@ The settings screen shows the right command under **Audio source**; tap it to co
 
 - **Blocked apps**: apps can opt out of audio capture. Phone/VoIP calls and some streaming and
   music apps cannot be captioned from device audio; use Microphone mode.
-- **Spoken language (Offline and Gemini)**: it must be chosen up front, and small Vosk models
-  favour speed over accuracy. Vosk's larger English model (`vosk-model-en-us-0.22-lgraph`,
-  128 MB) made about a quarter fewer word errors on LibriSpeech (7.6% vs 10.1% on clean speech,
-  17.1% vs 21.1% on harder speech) but needed 4.3 times the processing, more than most phones
-  can keep up with live, so the app keeps the small models.
+- **Spoken language (Offline and Gemini)**: the phone listens for one language at a time. When
+  people go on in another one, you have to [choose it](#changing-the-language); only Gemini Live
+  notices by itself.
+- **Speech recognition (Offline and Gemini)**: small Vosk models favour speed over accuracy.
+  Vosk's larger English model (`vosk-model-en-us-0.22-lgraph`, 128 MB) made about a quarter fewer
+  word errors on LibriSpeech (7.6% vs 10.1% on clean speech, 17.1% vs 21.1% on harder speech) but
+  needed 4.3 times the processing, more than most phones can keep up with live, so the app keeps
+  the small models.
 - **Gemini Live connections** last up to an hour (`gemini-4-live-translate`). The app opens the
   next one before the old one ends. Keys that can't use that model get the older
   `gemini-3.5-live-translate-preview`.
 - **Without internet** translations are as good as the Offline engine's, not Gemini's. In Gemini
   Live, the phone knows only the 25 spoken languages of the Offline engine, so it can't take over
   for others (Khmer speech, for example). A download that ends while captions run counts from the
-  next start of captions.
+  next start of captions, or from the next change of the language.
 - **Offline Khmer** needs a 650 MB download and is less accurate than Gemini.
   NLLB-200 is licensed CC-BY-NC 4.0 (non-commercial use only).
 
@@ -381,8 +414,11 @@ The settings screen shows the right command under **Audio source**; tap it to co
 | `CaptionStarter` | Starting captions: permissions and Android's screen-sharing question |
 | `CaptionTileService` | The Quick Settings button |
 | `CapturePrompt` | Whether Android's screen-sharing question is turned off, and the adb commands |
-| `CaptionService` | Foreground service: capture → recognise/translate → overlay and voice |
+| `CaptionService` | Foreground service: holds what stays when the language changes (sound, window, notification), and changes from one `CaptionSession` to the next |
+| `CaptionSession` | Captions in one pair of languages: capture → recognise/translate → overlay, voice and transcript |
+| `SoundInput` | The captured sound: other apps' or the microphone's |
 | `CaptionOverlay` | Floating, draggable subtitle window and its toolbar (pause, voice, size, style, lock…) |
+| `LanguagePicker` | The languages on that toolbar, and the lists to choose others from |
 | `SubtitleView` | The caption box: styles, outlined text, newest lines at the bottom, status dot |
 | `CaptionScheduler` | Shows Gemini Live's text when its voice speaks it, in order |
 | `Sentences` | Finds sentence ends; `SentenceBuffer` holds caption text as sentences |
@@ -397,13 +433,14 @@ The settings screen shows the right command under **Audio source**; tap it to co
 | `LiveBackup` | Gemini Live without internet: who gets the sound, and what the phone still has to hear |
 | `Connection` | Whether the phone has a working connection, and when it switches to another network |
 | `OfflineModels`, `DownloadService` | Which models the phone needs to translate by itself, and their download |
+| `Narrator` | Reads translations aloud in one language, with whichever voice is there |
 | `VoiceOutput` | Text-to-speech voice, PCM player, ducking, headphone detection |
 | `NaturalVoice` | Gemini's speech model for finished sentences, with the phone's voice as backup |
 | `SpeechQueue` | Which sentences to speak and how fast (`PlaybackPacing` and `PauseSkipper` for Gemini Live) |
 | `Transcript` | Saving sessions (`TranscriptStore`), and text/.srt export (`TranscriptFormat`) |
 | `Gemini` | Shared Gemini API calls and model fallback; `Summarizer` |
 | `TranscriptsActivity`, `TranscriptActivity` | Saved sessions; one transcript with summary, share and save |
-| `Languages`, `TextTidy` | Target language catalog per engine; text clean-up |
+| `Languages`, `SpeechLanguage`, `TextTidy` | The languages to translate into, per engine; the ones the phone can listen to; text clean-up |
 | `NllbTranslator`, `NllbTokenizer` | Offline NLLB-200 inference (greedy or beam search) and its tokenizer |
 | `tools/nllb_graphs.py` | Makes the model descriptions in `app/src/main/assets/nllb` |
 | `ModelManager` | Downloads (parts of) model files, checks and unpacks them |

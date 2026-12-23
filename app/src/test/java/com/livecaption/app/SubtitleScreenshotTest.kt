@@ -10,16 +10,20 @@ import android.graphics.Shader
 import android.view.ContextThemeWrapper
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.view.children
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowWindowManagerImpl
 import java.io.File
 import java.io.FileOutputStream
 
@@ -189,9 +193,13 @@ class SubtitleScreenshotTest {
         save(column, "offline-sign.png", backdrop = true)
     }
 
-    @Test
-    fun overlayWithControls() {
-        val prefs = Prefs(context)
+    private fun View.all(): Sequence<View> = sequenceOf(this) + ((this as? ViewGroup)?.children?.flatMap { it.all() } ?: emptySequence())
+
+    /** The captions with their toolbar, as they float on the screen. */
+    private fun overlay(use: (CaptionOverlay, root: View) -> Unit) {
+        val prefs = Prefs(context).apply {
+            for (tag in listOf("vi", "en", TargetLanguage.KHMER)) targetTag = tag
+        }
         val overlay = CaptionOverlay(context, prefs, NoActions)
         overlay.show()
         overlay.setVoiceButton(VoiceButton.ON)
@@ -203,9 +211,64 @@ class SubtitleScreenshotTest {
         CaptionOverlay::class.java.getDeclaredMethod("setControlsVisible", Boolean::class.java)
             .apply { isAccessible = true }
             .invoke(overlay, true)
-        val root = CaptionOverlay::class.java.getDeclaredField("root").apply { isAccessible = true }.get(overlay) as View
-        save(root, "overlay-controls.png", backdrop = true)
+        use(overlay, CaptionOverlay::class.java.getDeclaredField("root").apply { isAccessible = true }.get(overlay) as View)
         overlay.hide()
+    }
+
+    @Test
+    fun overlayWithControls() = overlay { _, root -> save(root, "overlay-controls.png", backdrop = true) }
+
+    @Test
+    fun overlayWhileTheNextLanguageIsGettingReady() = overlay { overlay, root ->
+        overlay.setProgress(context.getString(R.string.status_downloading_khmer, 37))
+        save(root, "overlay-progress.png", backdrop = true)
+        overlay.say(context.getString(R.string.backup_unknown_language, "Khmer"))
+        save(root, "overlay-message.png", backdrop = true)
+    }
+
+    @Test
+    fun languageLists() {
+        for ((chip, name) in listOf("Khmer ▾" to "language-list.png", "English (US) ▾" to "language-list-spoken.png")) {
+            overlay { _, root ->
+                root.all().filterIsInstance<TextView>().single { it.text.toString() == chip }.performClick()
+                val windows = shadowOf(context.getSystemService(WindowManager::class.java)) as ShadowWindowManagerImpl
+                saveScreen(name, root, windows.views.last())
+            }
+        }
+    }
+
+    /** The whole screen: captions at the bottom of a video, and something else in front of all that. */
+    private fun saveScreen(name: String, captions: View, front: View) {
+        val heightPx = (852 * density).toInt()
+        val exactly = { px: Int -> View.MeasureSpec.makeMeasureSpec(px, View.MeasureSpec.EXACTLY) }
+        repeat(2) {
+            captions.measure(exactly(widthPx), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+            captions.layout(0, 0, captions.measuredWidth, captions.measuredHeight)
+            front.measure(exactly(widthPx), exactly(heightPx))
+            front.layout(0, 0, widthPx, heightPx)
+            settle()
+        }
+        val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        drawVideo(canvas, bitmap)
+        canvas.save()
+        canvas.translate(0f, heightPx - captions.measuredHeight - 72 * density)
+        captions.draw(canvas)
+        canvas.restore()
+        front.draw(canvas)
+        FileOutputStream(File(outDir, name)).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    /** Stand-in for a video frame: dark and light areas, to judge readability on both. */
+    private fun drawVideo(canvas: Canvas, bitmap: Bitmap) {
+        val paint = Paint().apply {
+            shader = LinearGradient(
+                0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat(),
+                intArrayOf(Color.rgb(20, 30, 40), Color.rgb(120, 140, 160), Color.rgb(235, 225, 200)),
+                null, Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawRect(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat(), paint)
     }
 
     @Test
@@ -299,7 +362,7 @@ class SubtitleScreenshotTest {
     private fun settle() {
         repeat(30) {
             Thread.sleep(40)
-            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            shadowOf(android.os.Looper.getMainLooper()).idle()
         }
     }
 
@@ -329,17 +392,7 @@ class SubtitleScreenshotTest {
         val margin = if (backdrop) (24 * density).toInt() else 0
         val bitmap = Bitmap.createBitmap(view.measuredWidth, view.measuredHeight + 2 * margin, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
-        if (backdrop) {
-            // Stand-in for a video frame: dark and light areas, to judge readability on both.
-            val paint = Paint().apply {
-                shader = LinearGradient(
-                    0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat(),
-                    intArrayOf(Color.rgb(20, 30, 40), Color.rgb(120, 140, 160), Color.rgb(235, 225, 200)),
-                    null, Shader.TileMode.CLAMP,
-                )
-            }
-            canvas.drawRect(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat(), paint)
-        }
+        if (backdrop) drawVideo(canvas, bitmap)
         canvas.translate(0f, margin.toFloat())
         view.draw(canvas)
         FileOutputStream(File(outDir, name)).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }

@@ -1,5 +1,6 @@
 package com.livecaption.app
 
+import com.google.mlkit.nl.translate.TranslateLanguage
 import java.util.Locale
 
 /** How captions are translated. */
@@ -21,6 +22,14 @@ enum class TranslationEngine {
     }
 }
 
+/** The language of a code like "pt-BR", for which Gemini and ML Kit don't always use the same letters. */
+fun languageOf(code: String): String = code.substringBefore('-').lowercase().let { SAME_LANGUAGE[it] ?: it }
+
+private val SAME_LANGUAGE = mapOf("cmn" to "zh", "tl" to "fil", "nb" to "no", "iw" to "he", "in" to "id", "jw" to "jv")
+
+/** What is spoken, and what it is translated into. Without a [target], captions only show what is said. */
+data class LanguagePair(val spoken: SpeechLanguage, val target: TargetLanguage?)
+
 /**
  * A language captions can be translated into.
  *
@@ -38,6 +47,9 @@ data class TargetLanguage(val tag: String, val mlKit: String?, val live: String?
         TranslationEngine.GEMINI -> true
         TranslationEngine.LIVE -> live != null
     }
+
+    /** Whether speech that Gemini recognized as [code] is already in this language. */
+    fun isSpokenAs(code: String): Boolean = languageOf(code) == languageOf(live ?: tag)
 
     /** Locale for showing the language's name. */
     val locale: Locale get() = Locale.forLanguageTag(live ?: tag)
@@ -70,6 +82,24 @@ data class TargetLanguage(val tag: String, val mlKit: String?, val live: String?
 
         fun liveCodeFor(mlKitTag: String): String? =
             (ML_KIT_TO_LIVE[mlKitTag] ?: mlKitTag).takeIf { it in LIVE_CODES }
+
+        /** Every language that the app can translate into, with one engine or another. */
+        val ALL by lazy { catalog(TranslateLanguage.getAllLanguages()) }
+
+        fun byTag(tag: String): TargetLanguage? = ALL.firstOrNull { it.tag == tag }
+
+        /**
+         * What [engine] translates into if the user wants [tag]. An engine that doesn't have that language
+         * translates nothing, but Gemini Live can't do without one: it takes Khmer.
+         */
+        fun chosen(tag: String, engine: TranslationEngine): TargetLanguage? =
+            byTag(tag)?.takeIf { it.supports(engine) } ?: if (engine == TranslationEngine.LIVE) byTag(KHMER) else null
+
+        /** What [engine] can do, by name; null stands for captions without translation. */
+        fun offeredBy(engine: TranslationEngine, locale: Locale): List<TargetLanguage?> {
+            val languages = ALL.filter { it.supports(engine) }.sortedBy { it.displayName(locale) }
+            return if (engine == TranslationEngine.LIVE) languages else listOf(null) + languages
+        }
 
         /** All targets: ML Kit's languages, Khmer, then languages only Gemini Live adds. */
         fun catalog(mlKitTags: Collection<String>): List<TargetLanguage> {

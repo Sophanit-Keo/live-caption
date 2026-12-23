@@ -14,8 +14,8 @@ android {
         // 29 = Android 10, the first release that lets apps capture other apps' audio.
         minSdk = 29
         targetSdk = 36
-        versionCode = 11
-        versionName = "0.8.1"
+        versionCode = 12
+        versionName = "0.9.0"
         // Phone ABIs only; add "x86_64" to run on an emulator.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
@@ -50,7 +50,7 @@ android {
             if (project.hasProperty("screenshots")) {
                 it.systemProperty("screenshots.dir", layout.buildDirectory.dir("screenshots").get().asFile.path)
             } else {
-                it.exclude("**/*ScreenshotTest*", "**/*ScreenTest*")
+                it.exclude("**/*ScreenshotTest*", "**/*ScreenTest*", "**/*ServiceTest*")
             }
         }
     }

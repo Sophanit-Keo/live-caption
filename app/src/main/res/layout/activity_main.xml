@@ -215,7 +215,16 @@
             android:id="@+id/sourceLanguage"
             android:layout_width="match_parent"
             android:layout_height="48dp"
-            android:layout_marginBottom="16dp" />
+            android:layout_marginBottom="16dp"
+            android:saveEnabled="false" />
+
+        <TextView
+            android:id="@+id/sourceOthers"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
+            android:text="@string/spoken_language_others"
+            android:textAppearance="?attr/textAppearanceBodySmall" />
 
         <TextView
             android:id="@+id/sourceAuto"
@@ -234,11 +243,22 @@
             android:text="@string/translate_to"
             android:textAppearance="?attr/textAppearanceLabelLarge" />
 
+        <!-- Not saved with the screen: it would come back at the same place in a list that another
+             phone language has sorted differently. The settings remember the language itself. -->
         <Spinner
             android:id="@+id/targetLanguage"
             android:layout_width="match_parent"
             android:layout_height="48dp"
-            android:layout_marginBottom="16dp" />
+            android:layout_marginBottom="16dp"
+            android:saveEnabled="false" />
+
+        <TextView
+            android:id="@+id/targetMissing"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
+            android:textAppearance="?attr/textAppearanceBodySmall"
+            android:visibility="gone" />
 
         <TextView
             android:id="@+id/offlineKhmerHint"
@@ -295,7 +315,8 @@
                     <Spinner
                         android:id="@+id/backupLanguage"
                         android:layout_width="match_parent"
-                        android:layout_height="48dp" />
+                        android:layout_height="48dp"
+                        android:saveEnabled="false" />
 
                     <TextView
                         android:layout_width="match_parent"

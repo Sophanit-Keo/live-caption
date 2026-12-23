@@ -14,7 +14,6 @@ import android.util.Log
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
-import com.google.mlkit.nl.translate.TranslateLanguage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,7 +40,7 @@ class DownloadService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var job: Job? = null
     private var latestStart = 0
-    private val isConnected get() = ConnectionWatch(this).connection.value.exists
+    private val isConnected get() = Connection.of(this).exists
     private val wakeLock by lazy {
         getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LiveCaption:download")
             .apply { setReferenceCounted(false) }
@@ -58,8 +57,7 @@ class DownloadService : Service() {
 
     private fun start(intent: Intent): Job {
         val source = SpeechLanguage.byModelName(intent.getStringExtra(EXTRA_SOURCE))
-        val tag = intent.getStringExtra(EXTRA_TARGET)
-        val target = TargetLanguage.catalog(TranslateLanguage.getAllLanguages()).first { it.tag == tag }
+        val target = TargetLanguage.byTag(intent.getStringExtra(EXTRA_TARGET)!!)!!
         val what = nameOf(source, target)
         return scope.launch {
             status.value = try {

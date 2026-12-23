@@ -25,7 +25,6 @@ import java.util.concurrent.CancellationException
 class NllbTranslator(
     modelDir: File,
     graphs: Graphs,
-    sourceLanguage: String,
     targetLanguage: String = LANGUAGE_CODES.getValue("km"),
     threads: Int = 4,
     private val beams: Int = BEAMS,
@@ -39,7 +38,6 @@ class NllbTranslator(
     private val tokenizer = NllbTokenizer.load(File(modelDir, TOKENIZER_FILE))
     private val encoder: OrtSession
     private val decoder: OrtSession
-    private val sourceId = tokenizer.languageId(sourceLanguage).toLong()
     private val targetId = tokenizer.languageId(targetLanguage).toLong()
 
     /** The decoder's memory of the words so far, e.g. `past.0.key`. */
@@ -69,13 +67,18 @@ class NllbTranslator(
     }
 
     /**
-     * Translates [text]. [cancelled] is asked before every word; when it says yes, the work
-     * stops with a [CancellationException].
+     * Translates [text] from [sourceLanguage], one of [LANGUAGE_CODES]. [cancelled] is asked before
+     * every word; when it says yes, the work stops with a [CancellationException].
      */
-    fun translate(text: String, beams: Int = this.beams, cancelled: () -> Boolean = { false }): String {
+    fun translate(
+        text: String,
+        sourceLanguage: String,
+        beams: Int = this.beams,
+        cancelled: () -> Boolean = { false },
+    ): String {
         val words = tokenizer.encode(text)
         if (words.isEmpty()) return ""
-        val input = longArrayOf(sourceId) + words.take(MAX_INPUT_TOKENS).map { it.toLong() } + tokenizer.eos.toLong()
+        val input = longArrayOf(tokenizer.languageId(sourceLanguage).toLong()) + words.take(MAX_INPUT_TOKENS).map { it.toLong() } + tokenizer.eos.toLong()
         val maxNewTokens = minOf(MAX_OUTPUT_TOKENS, words.size * 3 + 10)
         val tokens = longTensor(input, 1).use { ids ->
             encoder.run(mapOf("input_ids" to ids)).use { source ->

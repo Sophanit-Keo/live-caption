@@ -1,6 +1,7 @@
 package com.livecaption.app
 
 import android.content.Context
+import com.google.android.gms.tasks.Task
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.common.model.RemoteModelManager
 import com.google.mlkit.nl.translate.TranslateRemoteModel
@@ -8,7 +9,12 @@ import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -78,7 +84,7 @@ class MlKitTranslator(private val context: Context, private val sourceTag: Strin
         // Asked to download a model it has, ML Kit looks for a newer one, and waits for internet to get it.
         if (isInstalled(sourceTag) && isInstalled(targetTag)) return
         onStatus(context.getString(R.string.status_downloading_translation))
-        client.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
+        whileOnline(context) { client.downloadModelIfNeeded(DownloadConditions.Builder().build()) }
     }
 
     override suspend fun translate(text: String, context: List<TranslatedLine>, voice: VoiceType, draft: Boolean): String =
@@ -102,32 +108,99 @@ class MlKitTranslator(private val context: Context, private val sourceTag: Strin
                 false // Then it can't be used either.
             }
 
-        suspend fun download(tag: String) {
+        suspend fun download(context: Context, tag: String) = whileOnline(context) {
             RemoteModelManager.getInstance()
-                .download(TranslateRemoteModel.Builder(tag).build(), DownloadConditions.Builder().build()).await()
+                .download(TranslateRemoteModel.Builder(tag).build(), DownloadConditions.Builder().build())
+        }
+
+        /**
+         * Android does the [download] for ML Kit, and waits until it is sure that the phone reaches the internet.
+         * In a hotel's network, before one has logged in, that would be forever.
+         */
+        private suspend fun whileOnline(context: Context, download: () -> Task<Void>) {
+            val watch = ConnectionWatch(context)
+            watch.start()
+            try {
+                watch.connection.whileWorking(context.getString(R.string.no_connection)) { download().await() }
+            } finally {
+                watch.stop()
+            }
+        }
+    }
+}
+
+/**
+ * A model that is too big to be in memory twice: everybody who needs it uses the same one. It is
+ * freed [keepMs] after the last of them has closed it, because captions often start again at once,
+ * in another language. Not much later: Android freezes an app that has been out of use for ten
+ * seconds, and it would keep the memory.
+ */
+class SharedModel<T : AutoCloseable>(
+    private val keepMs: Long = 5_000,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+) {
+    private val lock = Mutex() // Guards all of the following, and the model while it is working.
+    private val users = mutableSetOf<Any>()
+    private var model: Deferred<T>? = null
+    private var closings = 0
+
+    /**
+     * Waits until the model is there for [user]; [load]s it if necessary, and then returns true.
+     * Loading can't be interrupted, but nobody has to wait for the end of it.
+     */
+    suspend fun open(user: Any, load: () -> T): Boolean {
+        var isNew = false
+        val loading = lock.withLock {
+            users += user
+            model ?: scope.async { load() }.also {
+                model = it
+                isNew = true
+            }
+        }
+        try {
+            loading.await()
+        } catch (e: Exception) {
+            if (loading.isCompleted) lock.withLock { if (model === loading) model = null }
+            throw e
+        }
+        return isNew
+    }
+
+    /** What [block] gets out of the model, or null if [user] has closed it. */
+    suspend fun <R> use(user: Any, block: suspend CoroutineScope.(T) -> R): R? = lock.withLock {
+        val loaded = model.takeIf { user in users } ?: return null
+        withContext(scope.coroutineContext.minusKey(Job)) { block(loaded.await()) }
+    }
+
+    /** [user] doesn't need it any more. A translation that is being cancelled may still be busy with its last word. */
+    fun close(user: Any) {
+        scope.launch {
+            val closing = lock.withLock { if (users.remove(user)) ++closings else return@launch }
+            delay(keepMs)
+            lock.withLock {
+                if (users.isNotEmpty() || closing != closings) return@launch
+                runCatching { model?.await() }.getOrNull()?.close()
+                model = null
+            }
         }
     }
 }
 
 /** Offline Khmer translation with NLLB-200; downloads the model (about 650 MB) on first use. */
 class OfflineKhmerTranslator(private val context: Context, private val sourceTag: String) : TextTranslator {
-    private var nllb: NllbTranslator? = null
-    private val lock = Mutex()
-    private val pacing = DraftPacing()
+
+    private val source = NllbTranslator.LANGUAGE_CODES.getValue(sourceTag)
 
     /** The sentence in progress is translated too, as often as this phone can manage. */
     override val partialIntervalMs: Long? get() = pacing.intervalMs
     override val minPartialWords = 3
 
     override suspend fun prepare(onStatus: (String) -> Unit) {
-        val source = NllbTranslator.LANGUAGE_CODES[sourceTag]
-            ?: throw IllegalArgumentException("Offline Khmer does not support this spoken language")
         download(context) { percent -> onStatus(context.getString(R.string.status_downloading_khmer, percent)) }
         onStatus(context.getString(R.string.status_loading_khmer))
-        // Stopped meanwhile, it still finishes loading: under the lock, so that close() frees it afterwards.
-        lock.withLock { withContext(Dispatchers.Default) { nllb = NllbTranslator(modelDir(context), graphs(), source) } }
+        val isNew = model.open(this) { NllbTranslator(modelDir(context), graphs()) }
         // The first translation also reads the model from storage: get that over with before captions start.
-        repeat(2) { translate(WARM_UP) }
+        if (isNew) repeat(2) { translate(WARM_UP) }
     }
 
     private fun graphs(): NllbTranslator.Graphs {
@@ -136,25 +209,14 @@ class OfflineKhmerTranslator(private val context: Context, private val sourceTag
     }
 
     override suspend fun translate(text: String, context: List<TranslatedLine>, voice: VoiceType, draft: Boolean): String =
-        lock.withLock {
-            withContext(Dispatchers.Default) {
-                val translator = nllb ?: return@withContext ""
-                val start = System.nanoTime()
-                val khmer = translator.translate(text, if (draft) 1 else NllbTranslator.BEAMS) { !isActive }
-                pacing.record((System.nanoTime() - start) / 1_000_000)
-                TextTidy.khmer(khmer)
-            }
-        }
+        model.use(this) { nllb ->
+            val start = System.nanoTime()
+            val khmer = nllb.translate(text, source, if (draft) 1 else NllbTranslator.BEAMS) { !isActive }
+            pacing.record((System.nanoTime() - start) / 1_000_000)
+            TextTidy.khmer(khmer)
+        }.orEmpty()
 
-    override fun close() {
-        // A cancelled translation may still be busy with its last word: free the model after that.
-        CoroutineScope(Dispatchers.Default).launch {
-            lock.withLock {
-                nllb?.close()
-                nllb = null
-            }
-        }
-    }
+    override fun close() = model.close(this)
 
     /** A published model file: the [ranges] of it that are needed, and their checksum. */
     private class ModelFile(val path: String, val ranges: List<LongRange>, val sha256: String) {
@@ -164,6 +226,12 @@ class OfflineKhmerTranslator(private val context: Context, private val sourceTag
 
     companion object {
         const val SIZE_MB = 650
+
+        /** It takes 0.6 GB of memory. */
+        private val model = SharedModel<NllbTranslator>()
+
+        /** How fast this phone is, whatever the spoken language. */
+        private val pacing = DraftPacing()
 
         private fun modelDir(context: Context) = File(context.filesDir, "nllb")
 
@@ -242,16 +310,23 @@ class GeminiTranslator(
     private val baseUrl: String = Gemini.BASE_URL,
     private val connectingMessage: String = "",
     private val style: TranslationStyle = TranslationStyle(),
+    private val key: Key = Key(),
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
 ) : TextTranslator {
 
-    private var model = MODELS.first()
+    /** What has been found out about [apiKey]. It is the same for all languages, so translators can share it. */
+    class Key {
+        /** The key works, and [model] is the best that it can use. */
+        var isChecked = false
+            internal set
+        internal var model = MODELS.first()
 
-    /** Steps in when [model] is out of quota or overloaded: limits are counted per model. */
-    private var backup: Gemini.Model? = null
+        /** Steps in when [model] is out of quota or overloaded: limits are counted per model. */
+        internal var backup: Gemini.Model? = null
 
-    /** [model] is out of quota until then. */
-    private var restingUntil = Long.MIN_VALUE
+        /** [model] is out of quota until then. */
+        internal var restingUntil = Long.MIN_VALUE
+    }
 
     // Free keys allow only a limited number of requests per minute: finished sentences come
     // first, and the sentence in progress is translated only when it is long. In 47 minutes of
@@ -261,29 +336,30 @@ class GeminiTranslator(
     override val minPartialWords = 10
     override val mergesSentences = true
 
-    val modelId: String get() = model.id
+    val modelId: String get() = key.model.id
 
     /** Picks the first model this key can use; a wrong key fails here, before captions start. */
     override suspend fun prepare(onStatus: (String) -> Unit) {
         if (connectingMessage.isNotEmpty()) onStatus(connectingMessage)
-        model = Gemini.withFallback(MODELS) { candidate ->
+        key.model = Gemini.withFallback(MODELS) { candidate ->
             try {
                 request(candidate, "Hello", emptyList(), VoiceType.UNKNOWN)
             } catch (e: RateLimitedException) {
                 "" // The key works; it is only out of quota for the moment.
             }
         }.first
-        backup = MODELS.dropWhile { it.id != model.id }.getOrNull(1)
+        key.backup = MODELS.dropWhile { it.id != modelId }.getOrNull(1)
+        key.isChecked = true
     }
 
     override suspend fun translate(text: String, context: List<TranslatedLine>, voice: VoiceType, draft: Boolean): String {
-        val problem = if (clock() < restingUntil) {
-            RateLimitedException(restingUntil - clock(), "Gemini rate limit reached")
+        val problem = if (clock() < key.restingUntil) {
+            RateLimitedException(key.restingUntil - clock(), "Gemini rate limit reached")
         } else {
             try {
-                return request(model, text, context, voice)
+                return request(key.model, text, context, voice)
             } catch (e: RateLimitedException) {
-                restingUntil = clock() + e.retryAfterMs
+                key.restingUntil = clock() + e.retryAfterMs
                 e
             } catch (e: GeminiException) {
                 if (e.code < 500) throw e
@@ -291,14 +367,14 @@ class GeminiTranslator(
             }
         }
         // Drafts are not worth the backup's quota.
-        val second = backup?.takeUnless { draft } ?: throw problem
+        val second = key.backup?.takeUnless { draft } ?: throw problem
         return try {
             request(second, text, context, voice)
         } catch (e: RateLimitedException) {
             // Neither works now: report the one that comes back first.
             throw if (problem is RateLimitedException && problem.retryAfterMs > e.retryAfterMs) e else problem
         } catch (e: GeminiException) {
-            if (e.code < 500) backup = null // This key can't use it.
+            if (e.code < 500) key.backup = null // It can't use that one.
             throw problem
         }
     }
@@ -325,7 +401,7 @@ class GeminiTranslator(
             append("If the caption is an unfinished sentence, translate it as an unfinished sentence. ")
             append("If you are told how the speaker sounds, use the polite words and forms such a person would use.")
             if (style.topic.isNotBlank()) append(" The speech comes from: ${style.topic.trim()}.")
-            val rules = style.rules()
+            val rules = style.rules(targetName)
             if (rules.isNotEmpty()) append(' ').append(rules)
             if (style.terms.isNotEmpty()) append(" Speech recognition often misspells these terms: recognize them by their sound.")
             if (target.tag == TargetLanguage.KHMER) {

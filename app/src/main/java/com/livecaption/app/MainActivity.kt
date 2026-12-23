@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.SharedPreferences
 import android.os.Build
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
@@ -27,7 +28,6 @@ import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import com.google.mlkit.nl.translate.TranslateLanguage
 import com.livecaption.app.databinding.ActivityMainBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -38,8 +38,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: Prefs
-
-    private val catalog by lazy { TargetLanguage.catalog(TranslateLanguage.getAllLanguages()) }
+    private var prefsWatcher: SharedPreferences.OnSharedPreferenceChangeListener? = null
 
     /** Entries of the "Translate to" list; null is "no translation". */
     private var targets: List<TargetLanguage?> = emptyList()
@@ -119,10 +118,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        // The user may have just installed a voice in the text-to-speech settings.
-        refreshVoice()
-        // The captions' toolbar may have changed the look meanwhile.
+        // The captions' toolbar may have changed the languages and the look meanwhile, or the user
+        // has just installed a voice in the text-to-speech settings.
+        showLanguages()
         loadSubtitleSettings()
+        prefsWatcher = prefs.watch { if (it in Prefs.LANGUAGE_KEYS) showLanguages() }
         // Opening the app is a way out of locked captions.
         if (CaptionState.locked.value) CaptionService.unlock(this)
         // The screen-sharing question may have been turned on or off over adb meanwhile.
@@ -130,6 +130,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        prefsWatcher?.let(prefs::unwatch)
         releasePreview()
         super.onStop()
     }
@@ -174,19 +175,13 @@ class MainActivity : AppCompatActivity() {
         terms.setText(prefs.terms)
         terms.doAfterTextChanged { prefs.terms = it?.toString().orEmpty() }
 
+        // One choice for all engines, also for what listens when Gemini Live can't.
         for (list in listOf(sourceLanguage, backupLanguage)) {
             list.adapter = dropdown(SpeechLanguage.ALL)
-            list.setSelection(SpeechLanguage.ALL.indexOf(selectedSource()))
-            list.onSelected(::onSourceSelected)
+            list.onSelected { prefs.sourceModel = SpeechLanguage.ALL[it].modelName }
         }
-
-        targetLanguage.onSelected {
-            prefs.targetTag = targets.getOrNull(it)?.tag.orEmpty()
-            updateHints()
-            refreshVoice()
-            refreshBackup()
-            updatePreview()
-        }
+        // What the user wants is only forgotten for something else, not because this engine doesn't have it.
+        targetLanguage.onSelected { if (targets[it] != prefs.target) prefs.targetTag = targets[it]?.tag.orEmpty() }
 
         offlineBackup.isChecked = prefs.offlineBackup
         offlineBackup.setOnCheckedChangeListener { _, checked ->
@@ -310,7 +305,7 @@ class MainActivity : AppCompatActivity() {
         boxOpacity.isEnabled = boxStyle
         backgroundLabel.alpha = if (boxStyle) 1f else 0.5f
         // Two sentences, so both subtitle layouts can be seen.
-        val target = selectedTarget()
+        val target = prefs.target
         val woman = SpeakerInfo(1, VoiceType.WOMAN)
         val man = SpeakerInfo(2, VoiceType.MAN)
         fun twoSpeakers(first: String, second: String) =
@@ -332,48 +327,37 @@ class MainActivity : AppCompatActivity() {
         onlineSettings.isVisible = current.needsApiKey
         syncCaptions.isVisible = current == TranslationEngine.LIVE
         // Gemini Live recognises the spoken language by itself.
-        sourceLanguage.isVisible = current != TranslationEngine.LIVE
+        for (view in listOf(sourceLanguage, sourceOthers)) view.isVisible = current != TranslationEngine.LIVE
         sourceAuto.isVisible = current == TranslationEngine.LIVE
 
         val locale = resources.configuration.locales[0]
-        val supported = catalog.filter { it.supports(current) }.sortedBy { it.displayName(locale) }
-        targets = (if (current == TranslationEngine.LIVE) emptyList() else listOf(null)) + supported
+        targets = TargetLanguage.offeredBy(current, locale)
         targetLanguage.adapter = dropdown(targets.map { it?.displayName(locale) ?: getString(R.string.no_translation) })
-        val saved = targets.indexOfFirst { it?.tag == prefs.targetTag }
-        val index = when {
-            saved >= 0 -> saved
-            current == TranslationEngine.LIVE -> targets.indexOfFirst { it?.tag == TargetLanguage.KHMER }.coerceAtLeast(0)
-            else -> 0
-        }
-        targetLanguage.setSelection(index)
-        prefs.targetTag = targets.getOrNull(index)?.tag.orEmpty()
-        updateHints()
+        showLanguages()
+    }
+
+    /** Puts the chosen languages on screen, and what depends on them. */
+    private fun showLanguages() = with(binding) {
+        val source = SpeechLanguage.ALL.indexOf(selectedSource())
+        for (list in listOf(sourceLanguage, backupLanguage)) list.setSelection(source)
+        val target = prefs.target
+        targets.indexOf(target).takeIf { it >= 0 }?.let(targetLanguage::setSelection)
+        val wanted = TargetLanguage.byTag(prefs.targetTag)
+        targetMissing.isVisible = wanted != null && wanted != target
+        if (wanted != null) targetMissing.text = getString(R.string.target_missing, wanted.displayName(resources.configuration.locales[0]))
+        offlineKhmerHint.isVisible = prefs.engine == TranslationEngine.OFFLINE && target?.tag == TargetLanguage.KHMER
         refreshVoice()
         refreshBackup()
-    }
-
-    /** One choice for all engines, also for what listens when Gemini Live can't. */
-    private fun onSourceSelected(index: Int) = with(binding) {
-        prefs.sourceModel = SpeechLanguage.ALL[index].modelName
-        // Each list reports a new selection, which comes back here.
-        listOf(sourceLanguage, backupLanguage).forEach { if (it.selectedItemPosition != index) it.setSelection(index) }
-        refreshBackup()
-    }
-
-    private fun updateHints() {
-        binding.offlineKhmerHint.isVisible =
-            prefs.engine == TranslationEngine.OFFLINE && prefs.targetTag == TargetLanguage.KHMER
+        updatePreview()
     }
 
     private fun selectedSource(): SpeechLanguage = SpeechLanguage.byModelName(prefs.sourceModel)
-
-    private fun selectedTarget(): TargetLanguage? = catalog.firstOrNull { it.tag == prefs.targetTag }
 
     /** Shows whether this phone can translate without Gemini, and offers what it takes. */
     private fun refreshBackup() = with(binding) {
         backupCheck?.cancel()
         val source = selectedSource()
-        val target = selectedTarget()
+        val target = prefs.target
         val live = prefs.engine == TranslationEngine.LIVE
         // The Gemini engine doesn't translate what is already in the right language.
         backupSettings.isVisible = prefs.engine.needsApiKey && target != null && (live || source.translateTag != target.tag)
@@ -414,14 +398,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun onBackupButton() {
         if (DownloadService.status.value is DownloadStatus.Running) return DownloadService.cancel(this)
-        DownloadService.start(this, selectedSource(), selectedTarget() ?: return)
+        DownloadService.start(this, selectedSource(), prefs.target ?: return)
     }
 
     /** Shows how the translation will be spoken, and checks that a voice exists for the language. */
     private fun refreshVoice() = with(binding) {
         voiceCheck?.cancel()
         releasePreview()
-        val target = selectedTarget()
+        val target = prefs.target
         voiceSettings.isVisible = prefs.voiceEnabled
         naturalVoiceSettings.isVisible = target != null && prefs.engine == TranslationEngine.GEMINI
         val geminiSpeaks = target != null && (prefs.engine == TranslationEngine.LIVE || naturalVoiceOn)
@@ -471,7 +455,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun previewVoice() {
-        val target = selectedTarget() ?: return
+        val target = prefs.target ?: return
         if (naturalVoiceOn) return previewNaturalVoice(target)
         val tts = previewTts ?: return
         tts.setAudioAttributes(VoiceAudio.attributes)
@@ -541,13 +525,12 @@ class MainActivity : AppCompatActivity() {
             is CaptionStatus.Preparing -> status.message
             is CaptionStatus.Error -> getString(R.string.status_error, status.message)
         }
-        // Settings are read when captions start, so lock them while running.
+        // These are read when captions start, so lock them while running. The languages, looks and
+        // voice settings apply to running captions at once.
         val editable = !status.isActive
-        // Looks and voice settings apply to running captions at once.
         listOf(
             engineOffline, engineGemini, engineLive, apiKeyLayout, topicLayout, toneNatural, tonePolite, toneCasual,
-            termsLayout, sourceLanguage, targetLanguage, offlineBackup, backupLanguage, sourceDevice, sourceMic,
-            saveTranscripts, identifySpeakers,
+            termsLayout, offlineBackup, sourceDevice, sourceMic, saveTranscripts, identifySpeakers,
         ).forEach { it.isEnabled = editable }
     }
 

@@ -7,13 +7,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.future.asCompletableFuture
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
-import okio.ByteString.Companion.encodeUtf8
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -35,35 +31,6 @@ class LiveTranslateTest {
     private val client = OkHttpClient()
     private val executor = Executors.newSingleThreadExecutor()
     private val scope = CoroutineScope(SupervisorJob() + executor.asCoroutineDispatcher())
-
-    /** Server side of one WebSocket connection. */
-    private class FakeGemini : WebSocketListener() {
-        val received = LinkedBlockingQueue<JSONObject>()
-        @Volatile var socket: WebSocket? = null
-        val opened = LinkedBlockingQueue<Unit>()
-        val closed = LinkedBlockingQueue<Int>()
-
-        override fun onOpen(webSocket: WebSocket, response: Response) {
-            socket = webSocket
-            opened.add(Unit)
-        }
-
-        override fun onMessage(webSocket: WebSocket, text: String) {
-            received.add(JSONObject(text))
-        }
-
-        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            closed.add(code)
-            webSocket.close(1000, null)
-        }
-
-        fun next(): JSONObject = received.poll(5, TimeUnit.SECONDS) ?: error("No message from the app")
-
-        /** Gemini sends JSON in binary frames. */
-        fun send(json: String) {
-            socket!!.send(json.encodeUtf8())
-        }
-    }
 
     private fun connection(): FakeGemini = FakeGemini().also {
         server.enqueue(MockResponse().withWebSocketUpgrade(it))
@@ -249,8 +216,6 @@ class LiveTranslateTest {
             ?.getJSONObject("voiceConfig")?.getJSONObject("prebuiltVoiceConfig")?.getString("voiceName")
         return setup.getString("model").removePrefix("models/") to voice
     }
-
-    private fun FakeGemini.ready() = send("""{"setupComplete":{}}""")
 
     /** Audio that can be told apart by its first byte. */
     private fun chunk(id: Int) = ByteArray(3200).also { it[0] = id.toByte() }

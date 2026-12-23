@@ -138,6 +138,8 @@ class BackupTranslator(
     private val connection: StateFlow<Connection>,
     private val clock: () -> Long,
     private val listener: Listener,
+    /** Gemini has already translated something with this key, and its model is chosen. */
+    private var prepared: Boolean = false,
 ) : TextTranslator {
 
     interface Listener {
@@ -159,9 +161,6 @@ class BackupTranslator(
 
     /** The phone's models can't be used: this is just Gemini from now on. */
     private var alone = false
-
-    /** Gemini's model is chosen. */
-    private var prepared = false
 
     /** The latest request to Gemini. */
     private var asking: Deferred<Result<String>>? = null
@@ -185,7 +184,7 @@ class BackupTranslator(
         following = scope.launch { connection.collectLatest(::follow) }
         val problem = try {
             if (!connection.value.exists) throw NoConnectionException()
-            withTimeoutOrNull(START_PATIENCE_MS) { gemini.prepare(onStatus) } ?: throw SocketTimeoutException(NO_ANSWER)
+            if (!prepared) withTimeoutOrNull(START_PATIENCE_MS) { gemini.prepare(onStatus) } ?: throw SocketTimeoutException(NO_ANSWER)
             prepared = true
             return
         } catch (e: IOException) {

@@ -64,9 +64,6 @@ class CaptionStarter(private val activity: ComponentActivity, private val onDone
             return stop(R.string.need_overlay_permission, Outcome.NOT_STARTED)
         }
         if (prefs.engine.needsApiKey && prefs.geminiApiKey.isEmpty()) return stop(R.string.need_api_key, Outcome.NEEDS_SETTINGS)
-        if (prefs.engine == TranslationEngine.LIVE && prefs.targetTag.isEmpty()) {
-            return stop(R.string.live_needs_target, Outcome.NEEDS_SETTINGS)
-        }
         if (prefs.useMicrophone) {
             CaptionService.start(activity)
             return onDone(Outcome.STARTED)

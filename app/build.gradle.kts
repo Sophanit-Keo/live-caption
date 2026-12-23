@@ -1,3 +1,5 @@
+import com.android.build.api.artifact.SingleArtifact
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -12,8 +14,8 @@ android {
         // 29 = Android 10, the first release that lets apps capture other apps' audio.
         minSdk = 29
         targetSdk = 36
-        versionCode = 10
-        versionName = "0.8.0"
+        versionCode = 11
+        versionName = "0.8.1"
         // Phone ABIs only; add "x86_64" to run on an emulator.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
@@ -54,6 +56,19 @@ android {
     }
     buildFeatures {
         viewBinding = true
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        // For ManifestTest: the manifest as it goes into the app, with all that the libraries add.
+        val manifest = variant.artifacts.get(SingleArtifact.MERGED_MANIFEST)
+        variant.hostTests.values.forEach { tests ->
+            tests.configureTestTask { task ->
+                task.inputs.file(manifest)
+                task.jvmArgumentProviders.add { listOf("-Dmerged.manifest=${manifest.get().asFile}") }
+            }
+        }
     }
 }
 

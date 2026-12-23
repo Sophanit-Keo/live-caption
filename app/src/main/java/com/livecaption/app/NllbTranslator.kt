@@ -34,7 +34,8 @@ class NllbTranslator(
     /** Contents of `encoder.onnx` and `decoder.onnx` from the app's assets. */
     class Graphs(val encoder: ByteArray, val decoder: ByteArray)
 
-    private val env = OrtEnvironment.getEnvironment()
+    // The manifest already takes out what would send reports to Microsoft; this is the library's own switch.
+    private val env = OrtEnvironment.getEnvironment().apply { setTelemetry(false) }
     private val tokenizer = NllbTokenizer.load(File(modelDir, TOKENIZER_FILE))
     private val encoder: OrtSession
     private val decoder: OrtSession

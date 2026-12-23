@@ -15,7 +15,7 @@ Pick one under **Translation engine**:
 | Voice in headphones | Phone's text-to-speech voice | Phone's voice, or Gemini's natural voice if you turn it on | Gemini's natural voice, close to real time |
 | Needs | One-time model downloads | Internet + Gemini API key | Internet + Gemini API key |
 | Without internet | Works | The phone goes on by itself, once it has the models | The phone goes on by itself, once it has the models |
-| What leaves the phone | Nothing | Caption text | The audio |
+| What leaves the phone | Nothing that is said | Caption text | The audio |
 
 ```
 Offline / Gemini:  audio ─▶ Vosk ─▶ TranslationPipeline ─▶ ML Kit / NLLB / Gemini ─▶ overlay
@@ -29,6 +29,12 @@ into the key field. Both Gemini engines work on the free tier; Google limits fre
 minute and per day. On a paid key, Live Translate costs about $0.037 per minute of audio, and
 the Gemini engine's natural voice about $0.50 per hour of speech, $1 from January 2027
 (Google's pricing page, December 2026).
+
+**Usage reports**: Google's ML Kit, which translates offline into all languages but Khmer, tells
+Google how it is used: the phone's model, the app's version, the speed and the languages, for
+example, but not what was said ([Google's list](https://developers.google.com/ml-kit/android-data-disclosure)).
+ONNX Runtime, which calculates offline Khmer, brings a part along that would report to Microsoft.
+The app leaves it out, and `ManifestTest` fails if an update of the library brings it back.
 
 | Helping Gemini translate | Choosing its voice |
 | --- | --- |

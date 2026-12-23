@@ -86,6 +86,48 @@ class TranscriptTest {
         assertThrows(IllegalArgumentException::class.java) { store.load("../escape") }
     }
 
+    /** What is saved of [id], when it is finished. */
+    private fun finished(id: String): Transcript {
+        repeat(500) {
+            store.load(id)?.takeIf { it.endedAt != null }?.let { return it }
+            Thread.sleep(10)
+        }
+        error("It was never finished")
+    }
+
+    @Test
+    fun runningCaptionsAreRecorded() {
+        var now = 50_000L
+        val recorder = TranscriptRecorder(store, info("r1")) { now }
+        assertEquals("r1", CaptionState.currentTranscript.value)
+        recorder.add(" Hello everyone. ", "សួស្តី។ ", start = 49_000, end = 52_000, SpeakerInfo(2, VoiceType.WOMAN))
+        recorder.add("Not translated.", " ", start = 53_000, end = 54_000, speaker = null)
+        recorder.add(" ", null, start = 55_000, end = 56_000, speaker = null) // Nothing at all.
+        now = 60_000
+        recorder.finish()
+        assertNull(CaptionState.currentTranscript.value)
+        assertEquals(
+            listOf(
+                TranscriptLine(0, 2_000, "Hello everyone.", "សួស្តី។", 2, VoiceType.WOMAN),
+                TranscriptLine(3_000, 4_000, "Not translated.", null),
+            ),
+            finished("r1").lines,
+        )
+    }
+
+    @Test
+    fun theNextLanguagesTranscriptIsAlreadyRunningWhenAnEmptyOneGoes() {
+        val first = TranscriptRecorder(store, info("r1")) { 0 }
+        val second = TranscriptRecorder(store, info("r2")) { 0 }
+        first.finish()
+        assertEquals("r2", CaptionState.currentTranscript.value)
+        second.add("Hello.", null, 0, 1_000, null)
+        second.finish()
+        finished("r2")
+        repeat(500) { if (store.load("r1") != null) Thread.sleep(10) }
+        assertEquals(listOf("r2"), store.list().map { it.info.id })
+    }
+
     @Test
     fun textExportShowsSummaryTranslationAndOriginal() {
         val t = Transcript(
@@ -172,10 +214,10 @@ class TranscriptTest {
 
     @Test
     fun voiceprintsAreReadFromVoskResults() {
-        val (vector, frames) = CaptionService.parseVoiceprint("""{"text":"hi","spk":[0.5,-1.25,2],"spk_frames":321}""")
+        val (vector, frames) = parseVoiceprint("""{"text":"hi","spk":[0.5,-1.25,2],"spk_frames":321}""")
         assertEquals(listOf(0.5f, -1.25f, 2f), vector!!.toList())
         assertEquals(321, frames)
-        assertNull(CaptionService.parseVoiceprint("""{"text":"hi"}""").first)
+        assertNull(parseVoiceprint("""{"text":"hi"}""").first)
     }
 
     @Test
@@ -230,8 +272,14 @@ class TranscriptTest {
         val failing = object : TextTranslator {
             var fail = true
             override val partialIntervalMs: Long? = null
+            override val mergesSentences = true
             override suspend fun prepare(onStatus: (String) -> Unit) = Unit
-            override suspend fun translate(text: String, context: List<TranslatedLine>): String {
+            override suspend fun translate(
+                text: String,
+                context: List<TranslatedLine>,
+                voice: VoiceType,
+                draft: Boolean,
+            ): String {
                 if (fail) {
                     fail = false
                     throw IllegalStateException("boom")

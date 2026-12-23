@@ -1,10 +1,22 @@
 package com.livecaption.app
 
 import android.content.Context
+import com.google.android.gms.tasks.Task
 import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.common.model.RemoteModelManager
+import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
@@ -21,7 +33,7 @@ data class TranslatedLine(val source: String, val translation: String, val parts
 /** The service asked us to slow down; try again after [retryAfterMs]. */
 class RateLimitedException(val retryAfterMs: Long, message: String) : IOException(message)
 
-interface TextTranslator {
+interface TextTranslator : AutoCloseable {
     /**
      * Minimum pause between translations of the unfinished sentence, or null to
      * translate finished sentences only.
@@ -31,17 +43,37 @@ interface TextTranslator {
     /** Unfinished sentences shorter than this are not translated (saves requests). */
     val minPartialWords: Int get() = 1
 
+    /**
+     * Whether sentences that had to wait are sent as one request. That saves requests online; the
+     * offline models work sentence by sentence and lose words when they get several at once
+     * (NLLB, 50 pairs of FLORES-200 sentences: chrF 39.3 together, 40.7 one after the other).
+     */
+    val mergesSentences: Boolean get() = false
+
     /** Gets ready to translate (downloads a model, or checks the online service); throws on failure. */
     suspend fun prepare(onStatus: (String) -> Unit)
 
-    /** [context] holds the most recent finished lines, oldest first; engines may ignore it. */
-    suspend fun translate(text: String, context: List<TranslatedLine> = emptyList()): String
+    /**
+     * Translates one caption. [context] holds the most recent finished lines, oldest first, and
+     * [voice] is how the speaker sounds; engines may ignore both. A [draft] is of an unfinished
+     * sentence and is replaced soon, so speed matters more than polish.
+     */
+    suspend fun translate(
+        text: String,
+        context: List<TranslatedLine> = emptyList(),
+        voice: VoiceType = VoiceType.UNKNOWN,
+        draft: Boolean = false,
+    ): String
 
-    fun close()
+    override fun close()
 }
 
+/** Whether the same request may work a moment later: the connection failed or the service had a hiccup. */
+internal fun isTransient(e: Exception) = e is IOException && (e !is GeminiException || e.code >= 500)
+
 /** Offline translation with ML Kit. */
-class MlKitTranslator(private val context: Context, sourceTag: String, targetTag: String) : TextTranslator {
+class MlKitTranslator(private val context: Context, private val sourceTag: String, private val targetTag: String) :
+    TextTranslator {
     private val client = Translation.getClient(
         TranslatorOptions.Builder().setSourceLanguage(sourceTag).setTargetLanguage(targetTag).build(),
     )
@@ -49,61 +81,221 @@ class MlKitTranslator(private val context: Context, sourceTag: String, targetTag
     override val partialIntervalMs = 0L
 
     override suspend fun prepare(onStatus: (String) -> Unit) {
+        // Asked to download a model it has, ML Kit looks for a newer one, and waits for internet to get it.
+        if (isInstalled(sourceTag) && isInstalled(targetTag)) return
         onStatus(context.getString(R.string.status_downloading_translation))
-        client.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
+        whileOnline(context) { client.downloadModelIfNeeded(DownloadConditions.Builder().build()) }
     }
 
-    override suspend fun translate(text: String, context: List<TranslatedLine>): String =
+    override suspend fun translate(text: String, context: List<TranslatedLine>, voice: VoiceType, draft: Boolean): String =
         client.translate(text).await()
 
     override fun close() = client.close()
+
+    companion object {
+        /** ML Kit has one model per language, of about this size. */
+        const val SIZE_MB = 30
+
+        /** The language that needs no model. */
+        const val BUILT_IN = "en"
+
+        suspend fun isInstalled(tag: String): Boolean =
+            try {
+                RemoteModelManager.getInstance().isModelDownloaded(TranslateRemoteModel.Builder(tag).build()).await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false // Then it can't be used either.
+            }
+
+        suspend fun download(context: Context, tag: String) = whileOnline(context) {
+            RemoteModelManager.getInstance()
+                .download(TranslateRemoteModel.Builder(tag).build(), DownloadConditions.Builder().build())
+        }
+
+        /**
+         * Android does the [download] for ML Kit, and waits until it is sure that the phone reaches the internet.
+         * In a hotel's network, before one has logged in, that would be forever.
+         */
+        private suspend fun whileOnline(context: Context, download: () -> Task<Void>) {
+            val watch = ConnectionWatch(context)
+            watch.start()
+            try {
+                watch.connection.whileWorking(context.getString(R.string.no_connection)) { download().await() }
+            } finally {
+                watch.stop()
+            }
+        }
+    }
 }
 
-/** Offline Khmer translation with NLLB-200; downloads the model (about 910 MB) on first use. */
-class OfflineKhmerTranslator(private val context: Context, private val sourceTag: String) : TextTranslator {
-    private var nllb: NllbTranslator? = null
-    private val lock = Mutex()
+/**
+ * A model that is too big to be in memory twice: everybody who needs it uses the same one. It is
+ * freed [keepMs] after the last of them has closed it, because captions often start again at once,
+ * in another language. Not much later: Android freezes an app that has been out of use for ten
+ * seconds, and it would keep the memory.
+ */
+class SharedModel<T : AutoCloseable>(
+    private val keepMs: Long = 5_000,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+) {
+    private val lock = Mutex() // Guards all of the following, and the model while it is working.
+    private val users = mutableSetOf<Any>()
+    private var model: Deferred<T>? = null
+    private var closings = 0
 
-    // A sentence takes seconds on a phone, so only finished sentences are translated.
-    override val partialIntervalMs: Long? = null
+    /**
+     * Waits until the model is there for [user]; [load]s it if necessary, and then returns true.
+     * Loading can't be interrupted, but nobody has to wait for the end of it.
+     */
+    suspend fun open(user: Any, load: () -> T): Boolean {
+        var isNew = false
+        val loading = lock.withLock {
+            users += user
+            model ?: scope.async { load() }.also {
+                model = it
+                isNew = true
+            }
+        }
+        try {
+            loading.await()
+        } catch (e: Exception) {
+            if (loading.isCompleted) lock.withLock { if (model === loading) model = null }
+            throw e
+        }
+        return isNew
+    }
+
+    /** What [block] gets out of the model, or null if [user] has closed it. */
+    suspend fun <R> use(user: Any, block: suspend CoroutineScope.(T) -> R): R? = lock.withLock {
+        val loaded = model.takeIf { user in users } ?: return null
+        withContext(scope.coroutineContext.minusKey(Job)) { block(loaded.await()) }
+    }
+
+    /** [user] doesn't need it any more. A translation that is being cancelled may still be busy with its last word. */
+    fun close(user: Any) {
+        scope.launch {
+            val closing = lock.withLock { if (users.remove(user)) ++closings else return@launch }
+            delay(keepMs)
+            lock.withLock {
+                if (users.isNotEmpty() || closing != closings) return@launch
+                runCatching { model?.await() }.getOrNull()?.close()
+                model = null
+            }
+        }
+    }
+}
+
+/** Offline Khmer translation with NLLB-200; downloads the model (about 650 MB) on first use. */
+class OfflineKhmerTranslator(private val context: Context, private val sourceTag: String) : TextTranslator {
+
+    private val source = NllbTranslator.LANGUAGE_CODES.getValue(sourceTag)
+
+    /** The sentence in progress is translated too, as often as this phone can manage. */
+    override val partialIntervalMs: Long? get() = pacing.intervalMs
+    override val minPartialWords = 3
 
     override suspend fun prepare(onStatus: (String) -> Unit) {
-        val source = NllbTranslator.LANGUAGE_CODES[sourceTag]
-            ?: throw IllegalArgumentException("Offline Khmer does not support this spoken language")
-        val dir = File(context.filesDir, "nllb").apply { mkdirs() }
-        val total = FILES.sumOf { it.second }
-        var before = 0L
-        for ((name, size) in FILES) {
-            val base = before
-            ModelManager.downloadFile("$BASE_URL/$name", File(dir, name.substringAfterLast('/'))) { done ->
-                onStatus(context.getString(R.string.status_downloading_khmer, ((base + done) * 100 / total).toInt()))
-            }
-            before += size
-        }
+        download(context) { percent -> onStatus(context.getString(R.string.status_downloading_khmer, percent)) }
         onStatus(context.getString(R.string.status_loading_khmer))
-        nllb = withContext(Dispatchers.Default) {
-            NllbTranslator(dir, source, NllbTranslator.LANGUAGE_CODES.getValue(TargetLanguage.KHMER), beams = NllbTranslator.BEAMS)
+        val isNew = model.open(this) { NllbTranslator(modelDir(context), graphs()) }
+        // The first translation also reads the model from storage: get that over with before captions start.
+        if (isNew) repeat(2) { translate(WARM_UP) }
+    }
+
+    private fun graphs(): NllbTranslator.Graphs {
+        fun read(name: String) = context.assets.open("nllb/$name").use { it.readBytes() }
+        return NllbTranslator.Graphs(read("encoder.onnx"), read("decoder.onnx"))
+    }
+
+    override suspend fun translate(text: String, context: List<TranslatedLine>, voice: VoiceType, draft: Boolean): String =
+        model.use(this) { nllb ->
+            val start = System.nanoTime()
+            val khmer = nllb.translate(text, source, if (draft) 1 else NllbTranslator.BEAMS) { !isActive }
+            pacing.record((System.nanoTime() - start) / 1_000_000)
+            TextTidy.khmer(khmer)
+        }.orEmpty()
+
+    override fun close() = model.close(this)
+
+    /** A published model file: the [ranges] of it that are needed, and their checksum. */
+    private class ModelFile(val path: String, val ranges: List<LongRange>, val sha256: String) {
+        val bytes = ranges.sumOf { it.last - it.first + 1 }
+        fun on(context: Context) = File(modelDir(context), path.substringAfterLast('/'))
+    }
+
+    companion object {
+        const val SIZE_MB = 650
+
+        /** It takes 0.6 GB of memory. */
+        private val model = SharedModel<NllbTranslator>()
+
+        /** How fast this phone is, whatever the spoken language. */
+        private val pacing = DraftPacing()
+
+        private fun modelDir(context: Context) = File(context.filesDir, "nllb")
+
+        fun isInstalled(context: Context): Boolean = FILES.all { it.on(context).isFile }
+
+        /** Downloads what is missing of the model; [onProgress] gets the percentage of all of it. */
+        suspend fun download(context: Context, onProgress: (Int) -> Unit) = ModelManager.alone("nllb") {
+            modelDir(context).mkdirs()
+            val total = FILES.sumOf { it.bytes }
+            var before = 0L
+            for (file in FILES) {
+                val base = before
+                ModelManager.downloadFile("$BASE_URL/${file.path}", file.on(context), file.ranges, file.sha256) { done ->
+                    onProgress(((base + done) * 100 / total).toInt())
+                }
+                before += file.bytes
+            }
         }
+
+        private const val WARM_UP = "Welcome everyone, and thank you for watching."
+
+        /**
+         * The revision is fixed because the graphs in the app's assets point to exact places in
+         * these files. `tools/nllb_graphs.py` prints the ranges and checksums; the gap in the
+         * encoder is a second copy of the vocabulary table (262 MB).
+         */
+        private const val BASE_URL =
+            "https://huggingface.co/Xenova/nllb-200-distilled-600M/resolve/261c31d1a5732c67cdd16d80e8d6088507c7ccea"
+        private val FILES = listOf(
+            ModelFile(
+                NllbTranslator.TOKENIZER_FILE, listOf(0L..17_331_223),
+                "8ac789ad7dabea44d41537822d48c516ba358374c51813e2cba78c006e150c94",
+            ),
+            ModelFile(
+                "onnx/${NllbTranslator.ENCODER_FILE}", listOf(0L..5_133_917, 267_489_000L..419_045_748),
+                "446dd5306850d7452f94798bd5ad41137c69b4d47c9edfd0898104039c4721c6",
+            ),
+            ModelFile(
+                "onnx/${NllbTranslator.DECODER_FILE}", listOf(0L..475_496_524),
+                "34465732b1efda20eed3aded2056c6c7937446fe6854cace3aa0914e822ae7f0",
+            ),
+        )
+    }
+}
+
+/**
+ * How often a phone can afford to translate the sentence in progress, from how long its
+ * translations take. Phones differ widely, so this is measured rather than assumed.
+ */
+class DraftPacing {
+    private var typicalMs: Double? = null
+
+    fun record(ms: Long) {
+        typicalMs = typicalMs?.let { it + (ms - it) * SMOOTHING } ?: ms.toDouble()
     }
 
-    override suspend fun translate(text: String, context: List<TranslatedLine>): String = lock.withLock {
-        withContext(Dispatchers.Default) { TextTidy.khmer(nllb?.translate(text).orEmpty()) }
-    }
-
-    override fun close() {
-        nllb?.close()
-        nllb = null
-    }
+    /** Pause between drafts: they take at most a third of the time. Null on phones too slow for drafts. */
+    val intervalMs: Long?
+        get() = typicalMs?.takeIf { it <= SLOWEST_MS }?.let { maxOf(MIN_INTERVAL_MS, (it * 3).toLong()) }
 
     private companion object {
-        const val BASE_URL = "https://huggingface.co/Xenova/nllb-200-distilled-600M/resolve/main"
-
-        /** File name (relative to [BASE_URL]) → size in bytes, used for overall progress. */
-        val FILES = listOf(
-            NllbTranslator.TOKENIZER_FILE to 17_331_224L,
-            "onnx/${NllbTranslator.ENCODER_FILE}" to 419_120_483L,
-            "onnx/${NllbTranslator.DECODER_FILE}" to 475_505_771L,
-        )
+        const val SMOOTHING = 0.3
+        const val SLOWEST_MS = 1_500.0
+        const val MIN_INTERVAL_MS = 1_000L
     }
 }
 
@@ -117,37 +309,85 @@ class GeminiTranslator(
     private val target: TargetLanguage,
     private val baseUrl: String = Gemini.BASE_URL,
     private val connectingMessage: String = "",
-    /** Optional description of what is being watched, to help with terms and names. */
-    private val topic: String = "",
+    private val style: TranslationStyle = TranslationStyle(),
+    private val key: Key = Key(),
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
 ) : TextTranslator {
 
-    private var model = MODELS.first()
+    /** What has been found out about [apiKey]. It is the same for all languages, so translators can share it. */
+    class Key {
+        /** The key works, and [model] is the best that it can use. */
+        var isChecked = false
+            internal set
+        internal var model = MODELS.first()
+
+        /** Steps in when [model] is out of quota or overloaded: limits are counted per model. */
+        internal var backup: Gemini.Model? = null
+
+        /** [model] is out of quota until then. */
+        internal var restingUntil = Long.MIN_VALUE
+    }
 
     // Free keys allow only a limited number of requests per minute: finished sentences come
-    // first, and the sentence in progress is refreshed only when it is long.
-    override val partialIntervalMs: Long? = 5_000L
-    override val minPartialWords = 6
+    // first, and the sentence in progress is translated only when it is long. In 47 minutes of
+    // read English this took 18 requests a minute, and its first words were translated 2.8 seconds
+    // after they began (median). A draft every 5 seconds from 6 words on took 21, for 2.0 seconds.
+    override val partialIntervalMs: Long? = 6_000L
+    override val minPartialWords = 10
+    override val mergesSentences = true
 
-    val modelId: String get() = model.id
+    val modelId: String get() = key.model.id
 
     /** Picks the first model this key can use; a wrong key fails here, before captions start. */
     override suspend fun prepare(onStatus: (String) -> Unit) {
         if (connectingMessage.isNotEmpty()) onStatus(connectingMessage)
-        model = Gemini.withFallback(MODELS) { candidate ->
+        key.model = Gemini.withFallback(MODELS) { candidate ->
             try {
-                request(candidate, "Hello", emptyList())
+                request(candidate, "Hello", emptyList(), VoiceType.UNKNOWN)
             } catch (e: RateLimitedException) {
                 "" // The key works; it is only out of quota for the moment.
             }
         }.first
+        key.backup = MODELS.dropWhile { it.id != modelId }.getOrNull(1)
+        key.isChecked = true
     }
 
-    override suspend fun translate(text: String, context: List<TranslatedLine>): String = request(model, text, context)
+    override suspend fun translate(text: String, context: List<TranslatedLine>, voice: VoiceType, draft: Boolean): String {
+        val problem = if (clock() < key.restingUntil) {
+            RateLimitedException(key.restingUntil - clock(), "Gemini rate limit reached")
+        } else {
+            try {
+                return request(key.model, text, context, voice)
+            } catch (e: RateLimitedException) {
+                key.restingUntil = clock() + e.retryAfterMs
+                e
+            } catch (e: GeminiException) {
+                if (e.code < 500) throw e
+                e
+            }
+        }
+        // Drafts are not worth the backup's quota.
+        val second = key.backup?.takeUnless { draft } ?: throw problem
+        return try {
+            request(second, text, context, voice)
+        } catch (e: RateLimitedException) {
+            // Neither works now: report the one that comes back first.
+            throw if (problem is RateLimitedException && problem.retryAfterMs > e.retryAfterMs) e else problem
+        } catch (e: GeminiException) {
+            if (e.code < 500) key.backup = null // It can't use that one.
+            throw problem
+        }
+    }
 
-    private suspend fun request(choice: Gemini.Model, text: String, context: List<TranslatedLine>): String =
-        Gemini.generate(baseUrl, apiKey, choice, buildRequest(choice, text, context))
+    private suspend fun request(choice: Gemini.Model, text: String, context: List<TranslatedLine>, voice: VoiceType): String =
+        Gemini.generate(baseUrl, apiKey, choice, buildRequest(choice, text, context, voice), CAPTION_TIMEOUT_MS)
 
-    internal fun buildRequest(choice: Gemini.Model, text: String, context: List<TranslatedLine>): String {
+    internal fun buildRequest(
+        choice: Gemini.Model,
+        text: String,
+        context: List<TranslatedLine>,
+        voice: VoiceType = VoiceType.UNKNOWN,
+    ): String {
         val targetName = target.englishName
         val instruction = buildString {
             append("You are a professional interpreter writing live subtitles. ")
@@ -158,8 +398,12 @@ class GeminiTranslator(
             append("Reply with only the $targetName translation of the caption after \"Translate this caption:\" - ")
             append("natural, fluent, everyday $targetName with correct punctuation, and no quotes, notes or alternatives. ")
             append("Keep names, numbers and brands accurate. ")
-            append("If the caption is an unfinished sentence, translate it as an unfinished sentence.")
-            if (topic.isNotBlank()) append(" The speech comes from: ${topic.trim()}.")
+            append("If the caption is an unfinished sentence, translate it as an unfinished sentence. ")
+            append("If you are told how the speaker sounds, use the polite words and forms such a person would use.")
+            if (style.topic.isNotBlank()) append(" The speech comes from: ${style.topic.trim()}.")
+            val rules = style.rules(targetName)
+            if (rules.isNotEmpty()) append(' ').append(rules)
+            if (style.terms.isNotEmpty()) append(" Speech recognition often misspells these terms: recognize them by their sound.")
             if (target.tag == TargetLanguage.KHMER) {
                 append(" Write in Khmer script. Do not put spaces between Khmer words; use spaces only ")
                 append("where Khmer writing normally separates phrases.")
@@ -171,6 +415,12 @@ class GeminiTranslator(
                 for (line in context) append(line.source).append(" => ").append(line.translation).append('\n')
                 append('\n')
             }
+            when (voice) {
+                VoiceType.MAN -> append("The speaker sounds like a man.\n")
+                VoiceType.WOMAN -> append("The speaker sounds like a woman.\n")
+                VoiceType.CHILD -> append("The speaker sounds like a child.\n")
+                VoiceType.UNKNOWN -> Unit
+            }
             append("Translate this caption:\n").append(text)
         }
         return Gemini.requestBody(choice, instruction, userText)
@@ -179,9 +429,13 @@ class GeminiTranslator(
     override fun close() = Unit
 
     companion object {
+        /** A caption that takes longer than this is asked for again. */
+        private const val CAPTION_TIMEOUT_MS = 10_000L
+
         /**
          * Tried in order. 3.5 Flash-Lite is Google's low-latency model for translation and thinks
-         * minimally by default; the Flash alias is a fallback for keys without access to it.
+         * minimally by default; the Flash alias is a fallback for keys without access to it, and
+         * steps in when Flash-Lite is out of quota.
          */
         val MODELS = listOf(
             Gemini.Model("gemini-3.5-flash-lite", null),

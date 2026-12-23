@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -17,6 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat
 import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
 import androidx.lifecycle.Lifecycle
@@ -30,20 +32,21 @@ import com.livecaption.app.databinding.ItemTranscriptHeaderBinding
 import com.livecaption.app.databinding.ItemTranscriptLineBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
-/** One saved transcript: its summary, every line, and sharing/saving. */
+/** One saved transcript: its summary, every line (tap one to hear it), and sharing/saving. */
 class TranscriptActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityTranscriptBinding
     private lateinit var store: TranscriptStore
     private lateinit var prefs: Prefs
     private lateinit var id: String
-    private val adapter = LinesAdapter(::bindHeader)
+    private val adapter = LinesAdapter(::bindHeader, ::toggleReading)
 
     private var transcript: Transcript? = null
     private var summarizing = false
@@ -92,6 +95,12 @@ class TranscriptActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStop() {
+        stopReading()
+        closeVoice()
+        super.onStop()
+    }
+
     private suspend fun load() {
         val t = withContext(Dispatchers.IO) { store.load(id) }
         if (t == null) {
@@ -116,6 +125,7 @@ class TranscriptActivity : AppCompatActivity() {
         )
         h.recording.isVisible = isLive
         h.noLines.isVisible = t.lines.isEmpty()
+        h.tapHint.isVisible = t.lines.isNotEmpty()
 
         val language = summaryLanguage(t)
         h.summaryLanguage.text = getString(R.string.summary_in, language.label)
@@ -143,6 +153,72 @@ class TranscriptActivity : AppCompatActivity() {
         }
         h.summaryHint.isVisible = h.summaryHint.text.isNotEmpty()
     }
+
+    // region Reading aloud
+
+    /** The phone's voice for [voiceLocale]; opened for the first line that is tapped. */
+    private var voice: TtsVoice? = null
+    private var voiceLocale: Locale? = null
+    private var reading: Job? = null
+    private val focus by lazy { VoiceFocus(this, prefs.duckOthers) { stopReading() } }
+
+    /** Reads [line] aloud, or stops if it is being read already. */
+    private fun toggleReading(line: TranscriptLine) {
+        val stop = adapter.reading == line
+        stopReading()
+        val locale = localeOf(line)
+        if (stop || locale == null) return
+        adapter.reading = line
+        reading = lifecycleScope.launch {
+            val voice = voiceFor(locale)
+            if (voice != null) voice.speak(line.translation ?: line.original, line.voice) else adapter.reading = null
+        }
+    }
+
+    /** The language [line] is read in. Gemini Live leaves what is already in the target language untranslated. */
+    private fun localeOf(line: TranscriptLine): Locale? {
+        val info = transcript?.info ?: return null
+        return if (line.translation != null || info.sourceTag == TranscriptInfo.AUTO) TranscriptLabels.targetLanguage(info)?.voiceLocale
+        else Locale.forLanguageTag(info.sourceTag)
+    }
+
+    private suspend fun voiceFor(locale: Locale): TtsVoice? {
+        if (locale == voiceLocale) return voice
+        closeVoice()
+        val language = locale.getDisplayLanguage(resources.configuration.locales[0])
+        when (val found = PhoneVoices.find(this, locale)) {
+            is VoiceLookup.Ready -> {
+                voice = TtsVoice(found.tts, prefs.voiceRate, SystemClock::elapsedRealtime, ::onSpeaking)
+                    .also { it.matchVoice = prefs.matchVoice }
+                voiceLocale = locale
+            }
+            is VoiceLookup.NeedsDownload ->
+                Toast.makeText(this, getString(R.string.voice_needs_download, language), Toast.LENGTH_LONG).show()
+            VoiceLookup.Unsupported ->
+                Toast.makeText(this, getString(R.string.voice_none, language), Toast.LENGTH_LONG).show()
+        }
+        return voice
+    }
+
+    private fun onSpeaking(speaking: Boolean) {
+        CaptionState.readingAloud.value = speaking
+        focus.setSpeaking(speaking)
+        if (!speaking) adapter.reading = null
+    }
+
+    private fun stopReading() {
+        reading?.cancel()
+        voice?.stop()
+        adapter.reading = null
+    }
+
+    private fun closeVoice() {
+        voice?.close()
+        voice = null
+        voiceLocale = null
+    }
+
+    // endregion
 
     // region Summary
 
@@ -276,10 +352,21 @@ class TranscriptActivity : AppCompatActivity() {
     // endregion
 
     /** The header (title, summary) followed by one row per line; new lines are inserted, not redrawn. */
-    private class LinesAdapter(private val bindHeader: (ItemTranscriptHeaderBinding) -> Unit) :
-        RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+    private class LinesAdapter(
+        private val bindHeader: (ItemTranscriptHeaderBinding) -> Unit,
+        private val onTap: (TranscriptLine) -> Unit,
+    ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
         private var lines: List<TranscriptLine> = emptyList()
+
+        /** The line being read aloud. */
+        var reading: TranscriptLine? = null
+            set(value) {
+                if (field == value) return
+                val changed = listOfNotNull(field, value)
+                field = value
+                changed.map(lines::indexOf).filter { it >= 0 }.forEach { notifyItemChanged(it + 1) }
+            }
 
         class Header(val binding: ItemTranscriptHeaderBinding) : RecyclerView.ViewHolder(binding.root)
         class Line(val binding: ItemTranscriptLineBinding) : RecyclerView.ViewHolder(binding.root)
@@ -323,6 +410,12 @@ class TranscriptActivity : AppCompatActivity() {
                         main.text = line.translation ?: line.original
                         secondary.text = line.original
                         secondary.isVisible = line.translation != null && line.original.isNotBlank()
+                        root.isActivated = line == reading
+                        root.setOnClickListener { onTap(line) }
+                        val action = if (line == reading) R.string.transcript_stop else R.string.transcript_hear
+                        ViewCompat.replaceAccessibilityAction(
+                            root, AccessibilityActionCompat.ACTION_CLICK, root.context.getString(action), null,
+                        )
                     }
                 }
             }

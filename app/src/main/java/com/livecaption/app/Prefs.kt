@@ -23,14 +23,53 @@ class Prefs(context: Context) {
         }
     }
 
+    /** The language that is spoken: a [SpeechLanguage.modelName]. */
     var sourceModel: String
         get() = sp.getString("sourceModel", null) ?: SpeechLanguage.ALL[0].modelName
-        set(v) = sp.edit { putString("sourceModel", v) }
+        set(v) = chooseLanguages(v, targetTag)
 
-    /** Target language tag (see [TargetLanguage.tag]), or empty for captions without translation. */
+    /**
+     * The language that the user wants translations in (see [TargetLanguage.tag]), or empty for captions
+     * without translation. Not every engine has it: [target] is what the chosen one does.
+     */
     var targetTag: String
         get() = sp.getString("targetTag", "") ?: ""
-        set(v) = sp.edit { putString("targetTag", v) }
+        set(v) = chooseLanguages(sourceModel, v)
+
+    /** Changes both together, so that nobody gets to see one old and one new. */
+    fun chooseLanguages(source: String, target: String) {
+        fun newestFirst(new: String, old: String, before: List<String>) =
+            (listOf(new, old) + before).filter { it.isNotEmpty() }.distinct().take(MAX_RECENT).joinToString(",")
+        val oldSource = sourceModel
+        val oldTarget = targetTag
+        sp.edit {
+            if (source != oldSource) {
+                putString("sourceModel", source)
+                putString("recentSources", newestFirst(source, oldSource, recentSources))
+            }
+            if (target != oldTarget) {
+                putString("targetTag", target)
+                putString("recentTargets", newestFirst(target, oldTarget, recentTargets))
+            }
+        }
+    }
+
+    /** The languages chosen last, newest first: the user often goes back and forth between a few. */
+    val recentSources: List<String> get() = recent("recentSources")
+    val recentTargets: List<String> get() = recent("recentTargets")
+
+    private fun recent(key: String) = sp.getString(key, null)?.split(',').orEmpty()
+
+    /** What the chosen engine translates into; null for captions without translation. */
+    val target: TargetLanguage? get() = TargetLanguage.chosen(targetTag, engine)
+
+    /** The languages of captions with the chosen engine. */
+    val languages: LanguagePair
+        get() {
+            val spoken = SpeechLanguage.byModelName(sourceModel)
+            // Translating into the spoken language is pointless. Gemini Live finds out by itself what is spoken.
+            return LanguagePair(spoken, target?.takeIf { engine == TranslationEngine.LIVE || it.tag != spoken.translateTag })
+        }
 
     var engine: TranslationEngine
         get() = TranslationEngine.fromName(sp.getString("engine", null))
@@ -40,6 +79,11 @@ class Prefs(context: Context) {
     var geminiApiKey: String
         get() = sp.getString("cloudApiKey", "") ?: ""
         set(v) = sp.edit { putString("cloudApiKey", v) }
+
+    /** The phone translates while Gemini can't be reached, if it has the models for that (Gemini engines). */
+    var offlineBackup: Boolean
+        get() = sp.getBoolean("offlineBackup", true)
+        set(v) = sp.edit { putBoolean("offlineBackup", v) }
 
     var useMicrophone: Boolean
         get() = sp.getBoolean("useMicrophone", false)
@@ -105,7 +149,7 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("syncCaptions", true)
         set(v) = sp.edit { putBoolean("syncCaptions", v) }
 
-    /** Make Gemini Live's voice louder so it stands out over the original audio. */
+    /** Make Gemini's voices louder so they stand out over the original audio. */
     var voiceBoost: Boolean
         get() = sp.getBoolean("voiceBoost", true)
         set(v) = sp.edit { putBoolean("voiceBoost", v) }
@@ -114,6 +158,18 @@ class Prefs(context: Context) {
     var topic: String
         get() = sp.getString("topic", "") ?: ""
         set(v) = sp.edit { putString("topic", v) }
+
+    /** How polite the translation sounds (Gemini engines). */
+    var tone: Tone
+        get() = Tone.fromName(sp.getString("tone", null))
+        set(v) = sp.edit { putString("tone", v.name) }
+
+    /** The user's own names and terms, one per line; see [TranslationStyle.parseTerms] (Gemini engines). */
+    var terms: String
+        get() = sp.getString("terms", "") ?: ""
+        set(v) = sp.edit { putString("terms", v) }
+
+    fun translationStyle() = TranslationStyle(topic.trim(), tone, TranslationStyle.parseTerms(terms))
 
     /** Keep a transcript of each captions session on the phone (for reading, summaries, export). */
     var saveTranscripts: Boolean
@@ -125,12 +181,22 @@ class Prefs(context: Context) {
         get() = sp.getString("summaryLanguage", "") ?: ""
         set(v) = sp.edit { putString("summaryLanguage", v) }
 
-    /** Speak translations aloud (Gemini Live's voice, or the phone's text-to-speech). */
+    /** Speak translations aloud (with Gemini's voices, or the phone's text-to-speech). */
     var voiceEnabled: Boolean
         get() = sp.getBoolean("voiceEnabled", true)
         set(v) = sp.edit { putBoolean("voiceEnabled", v) }
 
-    /** Speech rate for the phone's text-to-speech voice (1 = normal). */
+    /** Speak with a natural voice from Gemini instead of the phone's (Gemini engine). */
+    var naturalVoice: Boolean
+        get() = sp.getBoolean("naturalVoice", false)
+        set(v) = sp.edit { putBoolean("naturalVoice", v) }
+
+    /** Who Gemini's voices sound like (Gemini Live and [naturalVoice]). */
+    var voiceChoice: VoiceChoice
+        get() = VoiceChoice.fromName(sp.getString("voiceChoice", null))
+        set(v) = sp.edit { putString("voiceChoice", v.name) }
+
+    /** Speech rate when a finished sentence is read aloud (1 = normal). */
     var voiceRate: Float
         get() = sp.getFloat("voiceRate", 1f)
         set(v) = sp.edit { putFloat("voiceRate", v) }
@@ -148,6 +214,10 @@ class Prefs(context: Context) {
     companion object {
         const val MIN_TEXT_SP = 12f
         const val MAX_TEXT_SP = 40f
+        private const val MAX_RECENT = 4
+
+        /** The languages; running captions change to them at once. */
+        val LANGUAGE_KEYS = setOf("sourceModel", "targetTag")
 
         /** Settings that change how captions look; applied to running captions at once. */
         val APPEARANCE_KEYS =

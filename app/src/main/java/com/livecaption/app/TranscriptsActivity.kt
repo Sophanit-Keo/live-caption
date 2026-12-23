@@ -15,7 +15,6 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.mlkit.nl.translate.TranslateLanguage
 import com.livecaption.app.databinding.ActivityTranscriptsBinding
 import com.livecaption.app.databinding.ItemTranscriptBinding
 import kotlinx.coroutines.Dispatchers
@@ -126,7 +125,7 @@ object TranscriptLabels {
 
     fun targetLanguage(info: TranscriptInfo): TargetLanguage? =
         info.targetTag.takeIf { it.isNotEmpty() }?.let { tag ->
-            TargetLanguage.catalog(TranslateLanguage.getAllLanguages()).firstOrNull { it.tag == tag }
+            TargetLanguage.byTag(tag)
         }
 
     fun meta(context: Context, t: Transcript): String =

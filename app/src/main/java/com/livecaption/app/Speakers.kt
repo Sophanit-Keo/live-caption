@@ -42,7 +42,7 @@ data class SpeakerInfo(val id: Int?, val voice: VoiceType) {
 class PitchTracker(private val sampleRate: Int = 16_000) {
     private val window = FloatArray(FRAME)
     private var filled = 0
-    private val pitches = ArrayList<Float>()
+    private val pitches = ArrayDeque<Float>()
     private val diff = FloatArray(TAU_MAX + 1)
     private val cmnd = FloatArray(TAU_MAX + 1)
 
@@ -54,7 +54,11 @@ class PitchTracker(private val sampleRate: Int = 16_000) {
         for (i in 0 until count) {
             window[filled++] = samples[i] / 32768f
             if (filled == FRAME) {
-                analyze()?.let { pitches += it }
+                analyze()?.let {
+                    // Nobody may ask for them for hours, while Gemini Live can't be reached.
+                    if (pitches.size == MAX_FRAMES) pitches.removeFirst()
+                    pitches.addLast(it)
+                }
                 // Slide by one hop: the next window overlaps this one by half.
                 System.arraycopy(window, HOP, window, 0, FRAME - HOP)
                 filled = FRAME - HOP
@@ -135,6 +139,9 @@ class PitchTracker(private val sampleRate: Int = 16_000) {
          * a -45 dB floor left 14 quiet ones without a verdict; at -60 dB 57 were right and none wrong.
          */
         const val ENERGY_FLOOR_DB = -60f
+
+        /** A minute of voiced speech is longer than any sentence. */
+        const val MAX_FRAMES = 3_000
 
         /** Half a second of voiced speech before guessing a voice type. */
         const val MIN_VOICED_FRAMES = 25

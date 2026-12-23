@@ -46,6 +46,17 @@ class SpeakersTest {
     }
 
     @Test
+    fun pitchOfALongTimeTakesLittleMemory() {
+        val tracker = PitchTracker()
+        val man = voice(115.0, 10.0)
+        repeat(8) { tracker.feed(man, man.size) }
+        assertEquals(3_000, tracker.voicedFrames)
+        val woman = voice(215.0, 40.0)
+        tracker.feed(woman, woman.size)
+        assertEquals("only the last minute counts", VoiceType.WOMAN, VoiceType.fromPitch(tracker.take()))
+    }
+
+    @Test
     fun silenceAndNoiseHaveNoPitch() {
         val tracker = PitchTracker()
         val silence = ShortArray(16_000)

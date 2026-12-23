@@ -1,8 +1,14 @@
 package com.livecaption.app
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okhttp3.Protocol
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -10,9 +16,15 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.io.InterruptedIOException
+import java.net.ServerSocket
+import java.net.Socket
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
 class GeminiTranslatorTest {
 
@@ -27,8 +39,10 @@ class GeminiTranslatorTest {
     @After
     fun tearDown() = server.shutdown()
 
-    private fun translator(target: TargetLanguage = khmer) =
-        GeminiTranslator("my-key", "English (US)", target, baseUrl = server.url("/").toString().trimEnd('/'))
+    private var now = 0L
+
+    private fun translator(target: TargetLanguage = khmer, style: TranslationStyle = TranslationStyle()) =
+        GeminiTranslator("my-key", "English (US)", target, server.url("/").toString().trimEnd('/'), style = style) { now }
 
     private fun reply(text: String) = MockResponse().setBody(
         """{"candidates":[{"content":{"role":"model","parts":[{"text":"$text\n"}]}}]}""",
@@ -62,6 +76,68 @@ class GeminiTranslatorTest {
         val config = body.getJSONObject("generationConfig")
         assertFalse(config.has("temperature"))
         assertFalse(config.has("thinkingConfig")) // Flash-Lite already thinks minimally.
+    }
+
+    /** Carries everything to the server at [port], until it is [cut]: from then on open connections swallow everything. */
+    private class Cable(private val port: Int) {
+        private val socket = ServerSocket(0)
+        private val cuts = AtomicInteger()
+        val address = "http://127.0.0.1:${socket.localPort}"
+
+        fun cut() = cuts.incrementAndGet()
+
+        fun lay() = thread(isDaemon = true) {
+            while (true) {
+                val app = socket.accept()
+                val server = Socket("127.0.0.1", port)
+                carry(app, server)
+                carry(server, app)
+            }
+        }
+
+        private fun carry(from: Socket, to: Socket) {
+            val cutsBefore = cuts.get()
+            thread(isDaemon = true) {
+                val buffer = ByteArray(8192)
+                runCatching {
+                    while (true) {
+                        val n = from.getInputStream().read(buffer)
+                        if (n < 0) break
+                        if (cuts.get() == cutsBefore) to.getOutputStream().write(buffer, 0, n)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun deadConnectionIsReplacedAfterTheFirstTimeout() = runBlocking {
+        val normal = Gemini.http
+        try {
+            // Like Google's servers, with one connection for everything.
+            Gemini.http = normal.newBuilder().protocols(listOf(Protocol.H2_PRIOR_KNOWLEDGE)).build()
+            server.shutdown()
+            server = MockWebServer().apply {
+                protocols = listOf(Protocol.H2_PRIOR_KNOWLEDGE)
+                start()
+            }
+            repeat(4) { server.enqueue(reply("ok")) }
+            val cable = Cable(server.port).apply { lay() }
+            suspend fun ask() = Gemini.generate(cable.address, "my-key", GeminiTranslator.MODELS[0], "{}", timeoutMs = 700)
+
+            assertEquals("ok", ask())
+            cable.cut()
+            try {
+                ask()
+                fail("the connection is dead")
+            } catch (e: InterruptedIOException) {
+                // Nobody told the app that it is.
+            }
+            assertEquals("ok", ask())
+            assertEquals("ok", ask())
+        } finally {
+            Gemini.http = normal
+        }
     }
 
     @Test
@@ -107,6 +183,131 @@ class GeminiTranslatorTest {
         )
         val e = assertThrows(RateLimitedException::class.java) { runBlocking { translator().translate("hi") } }
         assertEquals(17_500L, e.retryAfterMs)
+    }
+
+    private fun prepared(): GeminiTranslator {
+        server.enqueue(reply("សួស្តី"))
+        return translator().also { runBlocking { it.prepare {} } }.also { takeJson() }
+    }
+
+    @Test
+    fun theSecondModelStepsInWhileTheFirstIsOutOfQuota() = runBlocking {
+        val t = prepared()
+        server.enqueue(error(429, "Quota exceeded").setHeader("Retry-After", "20"))
+        server.enqueue(reply("ពីរ"))
+        assertEquals("ពីរ", t.translate("two"))
+        assertTrue(takeJson().first.contains("gemini-3.5-flash-lite"))
+        assertTrue(takeJson().first.contains("gemini-flash-latest"))
+
+        now = 10_000 // The first model still rests: it isn't asked in vain.
+        server.enqueue(reply("បី"))
+        assertEquals("បី", t.translate("three"))
+        assertTrue(takeJson().first.contains("gemini-flash-latest"))
+
+        now = 20_001
+        server.enqueue(reply("បួន"))
+        assertEquals("បួន", t.translate("four"))
+        assertTrue(takeJson().first.contains("gemini-3.5-flash-lite"))
+    }
+
+    @Test
+    fun theSecondModelStepsInWhenTheFirstIsOverloaded() = runBlocking {
+        val t = prepared()
+        server.enqueue(error(503, "The model is overloaded."))
+        server.enqueue(reply("ពីរ"))
+        assertEquals("ពីរ", t.translate("two"))
+    }
+
+    @Test
+    fun whenBothAreOutOfQuotaTheShorterWaitCounts() {
+        val t = prepared()
+        server.enqueue(error(429, "Quota").setHeader("Retry-After", "40"))
+        server.enqueue(error(429, "Quota").setHeader("Retry-After", "15"))
+        val e = assertThrows(RateLimitedException::class.java) { runBlocking { t.translate("two") } }
+        assertEquals(15_000L, e.retryAfterMs)
+    }
+
+    @Test
+    fun draftsDoNotUseTheSecondModel() {
+        val t = prepared()
+        server.enqueue(error(429, "Quota").setHeader("Retry-After", "40"))
+        assertThrows(RateLimitedException::class.java) { runBlocking { t.translate("two", draft = true) } }
+        takeJson()
+        now = 5_000
+        val e = assertThrows(RateLimitedException::class.java) { runBlocking { t.translate("two more", draft = true) } }
+        assertEquals(35_000L, e.retryAfterMs)
+        assertEquals(2, server.requestCount) // The second draft wasn't even sent.
+    }
+
+    @Test
+    fun captionsShareOneConnection() = runBlocking {
+        val t = prepared()
+        repeat(3) {
+            server.enqueue(reply("ok"))
+            t.translate("sentence $it")
+        }
+        assertEquals(listOf(1, 2, 3), List(3) { server.takeRequest().sequenceNumber })
+    }
+
+    @Test
+    fun cancellingStopsTheRequest() = runBlocking {
+        val t = prepared()
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        val job = launch(Dispatchers.Default) { t.translate("never mind") }
+        assertTrue(server.takeRequest(5, TimeUnit.SECONDS) != null)
+        withTimeout(2_000) { job.cancelAndJoin() }
+    }
+
+    @Test
+    fun theUsersWishesReachTheModel() {
+        val style = TranslationStyle(
+            topic = "a cooking show", tone = Tone.POLITE,
+            terms = TranslationStyle.parseTerms("Phnom Penh = ភ្នំពេញ\n\n  Kubernetes \nphnom penh = other\nfish sauce=> ទឹកត្រី"),
+        )
+        val body = JSONObject(translator(style = style).buildRequest(GeminiTranslator.MODELS[0], "yes", emptyList(), VoiceType.WOMAN))
+        val instruction = body.getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text")
+        assertTrue(instruction, instruction.contains("The speech comes from: a cooking show."))
+        assertTrue(instruction, instruction.contains("polite, formal language"))
+        assertTrue(instruction, instruction.contains("Always translate \"Phnom Penh\" as \"ភ្នំពេញ\", \"fish sauce\" as \"ទឹកត្រី\"."))
+        assertTrue(instruction, instruction.contains("Keep these untranslated and spelled like this: \"Kubernetes\"."))
+        val user = body.getJSONArray("contents").getJSONObject(0).getJSONArray("parts").getJSONObject(0).getString("text")
+        assertEquals("The speaker sounds like a woman.\nTranslate this caption:\nyes", user)
+        assertEquals("", TranslationStyle().rules("Khmer"))
+    }
+
+    /** They stay the same when the user changes the language, so they may be in the one from before. */
+    @Test
+    fun theUsersWordsFitAnyLanguage() {
+        val style = TranslationStyle(terms = TranslationStyle.parseTerms("boss = លោកនាយក\nVercel = Vercel\nAngkor Wat"))
+        val khmer = style.rules("Khmer")
+        assertTrue(khmer, khmer.startsWith("Always translate \"boss\" as \"លោកនាយក\". "))
+        assertTrue(khmer, khmer.contains("a word of another language, use the Khmer word for it instead."))
+        assertTrue(khmer, khmer.endsWith("Keep these untranslated and spelled like this: \"Vercel\", \"Angkor Wat\"."))
+        assertTrue(style.rules("Thai").contains("use the Thai word for it instead."))
+        val names = TranslationStyle(terms = TranslationStyle.parseTerms("Angkor Wat"))
+        assertEquals("Keep these untranslated and spelled like this: \"Angkor Wat\".", names.rules("Thai"))
+    }
+
+    @Test
+    fun theNextLanguageKnowsAllAboutTheKey() = runBlocking {
+        val key = GeminiTranslator.Key()
+        fun into(tag: String) = GeminiTranslator(
+            "my-key", "English (US)", TargetLanguage(tag, tag, tag), server.url("/").toString().trimEnd('/'), key = key,
+        ) { now }
+        val khmer = into("km")
+        assertFalse(key.isChecked)
+        server.enqueue(reply("សួស្តី"))
+        khmer.prepare {}
+        assertTrue(key.isChecked)
+        server.enqueue(error(429, "Quota exceeded").setHeader("Retry-After", "20"))
+        server.enqueue(reply("ពីរ"))
+        khmer.translate("two")
+        repeat(3) { takeJson() }
+
+        now = 10_000 // The first model still rests, whatever the language.
+        server.enqueue(reply("สาม"))
+        assertEquals("สาม", into("th").translate("three"))
+        assertTrue(takeJson().first.contains("gemini-flash-latest"))
     }
 
     @Test

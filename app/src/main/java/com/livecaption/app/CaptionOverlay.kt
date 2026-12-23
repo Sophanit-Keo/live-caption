@@ -7,6 +7,7 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -37,8 +38,8 @@ enum class VoiceButton {
 
 /**
  * The floating captions drawn on top of every app. Drag them to move them; tap them for a
- * toolbar (pause, voice, text size, style, original text, lock, settings, close).
- * Appearance changes made here are saved in [prefs], so they also apply next time.
+ * toolbar (languages, pause, voice, text size, style, original text, lock, settings, close).
+ * Changes made here are saved in [prefs], so they also apply next time.
  */
 class CaptionOverlay(
     private val context: Context,
@@ -87,18 +88,38 @@ class CaptionOverlay(
         isHorizontalScrollBarEnabled = false
         setBackgroundResource(R.drawable.controls_background)
         addView(controls)
+    }
+    private val languages = LanguagePicker(context, prefs) { setControlsVisible(true) }
+
+    /** Says what has just happened ([messages]), or else what is still missing for captions in other languages. */
+    private val note = TextView(context).apply {
+        setTextColor(Color.WHITE)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        gravity = Gravity.CENTER
+        maxLines = 4
+        ellipsize = TextUtils.TruncateAt.END
+        setBackgroundResource(R.drawable.controls_background)
+        setPadding(dp(14), dp(6), dp(14), dp(6))
         visibility = View.GONE
+    }
+    private var progress: String? = null
+    private val messages = ArrayDeque<String>()
+    private val nextNote = Runnable {
+        messages.removeFirst()
+        showNote()
     }
 
     private val root = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
-        // Above the captions, so showing it never moves the captions.
-        addView(
-            controlsBar,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                .apply { bottomMargin = dp(6) },
-        )
+        // Above the captions, so showing them never moves the captions.
+        for (part in listOf(languages.view, controlsBar, note)) {
+            addView(
+                part,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { bottomMargin = dp(6) },
+            )
+        }
         addView(subtitles, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
     }
 
@@ -121,6 +142,8 @@ class CaptionOverlay(
         installGestures()
         applyAppearance()
         fitControls()
+        showLanguages()
+        setControlsVisible(false)
     }
 
     fun show() {
@@ -132,6 +155,7 @@ class CaptionOverlay(
 
     fun hide() {
         handler.removeCallbacksAndMessages(null)
+        languages.close()
         if (!attached) return
         windowManager.removeView(root)
         attached = false
@@ -151,7 +175,33 @@ class CaptionOverlay(
         handler.postDelayed(clearIdle, IDLE_CLEAR_MS)
     }
 
-    fun setIndicator(state: CaptionIndicator) = subtitles.setIndicator(state)
+    /** The captions go on, and meanwhile others are getting ready: says how far that is, or null when it is over. */
+    fun setProgress(message: String?) {
+        progress = message
+        if (messages.isEmpty()) showNote()
+    }
+
+    /**
+     * Says for a few seconds what has happened. A toast might not be seen: the captions can cover it,
+     * and Android drops it if the user has turned off the app's notifications and is in another app.
+     */
+    fun say(message: String) {
+        if (message in messages) return
+        messages.addLast(message)
+        if (messages.size == 1) showNote()
+    }
+
+    private fun showNote() {
+        val message = messages.firstOrNull()
+        if (message != null) handler.postDelayed(nextNote, MESSAGE_MS)
+        // A screen reader reads what has happened, but not every percent.
+        note.accessibilityLiveRegion =
+            if (message != null) View.ACCESSIBILITY_LIVE_REGION_POLITE else View.ACCESSIBILITY_LIVE_REGION_NONE
+        note.text = message ?: progress
+        note.visibility = if (note.text.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    fun setIndicator(state: CaptionIndicator, offline: Boolean) = subtitles.setIndicator(state, offline)
 
     fun setPaused(paused: Boolean) {
         pauseButton.setImageResource(if (paused) R.drawable.ic_play else R.drawable.ic_pause)
@@ -183,6 +233,9 @@ class CaptionOverlay(
         originalButton.alpha = if (prefs.showOriginal) 1f else 0.45f
     }
 
+    /** Re-reads the languages from settings. */
+    fun showLanguages() = languages.update(boxWidth())
+
     /**
      * Locked captions let touches through to the app underneath (for video controls under
      * the captions). They are unlocked from the notification or by opening Live Caption.
@@ -198,17 +251,19 @@ class CaptionOverlay(
         actions.onLockChanged(locked)
     }
 
-    /** The screen rotated or resized: keep the box on screen and readable. */
+    /** The screen rotated or resized, or the phone's language changed: keep the box on screen and readable. */
     fun onConfigurationChanged() {
         params.width = boxWidth()
         fitControls()
+        languages.close()
+        showLanguages()
         params.y = params.y.coerceIn(0, maxY())
         if (attached) windowManager.updateViewLayout(root, params)
     }
 
     private fun setControlsVisible(visible: Boolean) {
         handler.removeCallbacks(hideControls)
-        controlsBar.visibility = if (visible) View.VISIBLE else View.GONE
+        for (part in listOf(languages.view, controlsBar)) part.visibility = if (visible) View.VISIBLE else View.GONE
         if (visible) handler.postDelayed(hideControls, CONTROLS_VISIBLE_MS)
     }
 
@@ -311,6 +366,7 @@ class CaptionOverlay(
     private companion object {
         const val IDLE_CLEAR_MS = 8_000L
         const val CONTROLS_VISIBLE_MS = 6_000L
+        const val MESSAGE_MS = 5_000L
         const val TEXT_STEP_SP = 2f
         const val BUTTON_MAX_DP = 44
         const val BUTTON_MIN_DP = 32

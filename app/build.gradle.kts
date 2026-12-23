@@ -1,3 +1,5 @@
+import com.android.build.api.artifact.SingleArtifact
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -12,8 +14,8 @@ android {
         // 29 = Android 10, the first release that lets apps capture other apps' audio.
         minSdk = 29
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.6.2"
+        versionCode = 12
+        versionName = "0.9.0"
         // Phone ABIs only; add "x86_64" to run on an emulator.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
@@ -43,17 +45,30 @@ android {
             it.systemProperty("voice.data", System.getenv("VOICE_DATA") ?: "")
             it.systemProperty("speakers.sweep", System.getenv("SPEAKERS_SWEEP") ?: "")
             it.maxHeapSize = "3g"
-            // Screenshots of the subtitle UI need Robolectric's Android runtime (a large
-            // download), so they only run with -Pscreenshots.
+            // Tests of the screens, and pictures of them, need Robolectric's Android runtime (a
+            // large download), so they only run with -Pscreenshots.
             if (project.hasProperty("screenshots")) {
                 it.systemProperty("screenshots.dir", layout.buildDirectory.dir("screenshots").get().asFile.path)
             } else {
-                it.exclude("**/*ScreenshotTest*")
+                it.exclude("**/*ScreenshotTest*", "**/*ScreenTest*", "**/*ServiceTest*")
             }
         }
     }
     buildFeatures {
         viewBinding = true
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        // For ManifestTest: the manifest as it goes into the app, with all that the libraries add.
+        val manifest = variant.artifacts.get(SingleArtifact.MERGED_MANIFEST)
+        variant.hostTests.values.forEach { tests ->
+            tests.configureTestTask { task ->
+                task.inputs.file(manifest)
+                task.jvmArgumentProviders.add { listOf("-Dmerged.manifest=${manifest.get().asFile}") }
+            }
+        }
     }
 }
 

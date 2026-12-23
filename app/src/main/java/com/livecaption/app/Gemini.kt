@@ -1,20 +1,29 @@
 package com.livecaption.app
 
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
-/** Error reply from the Gemini API. */
+/** Error reply from the Gemini API, or (with code 200) a reply without a usable answer. */
 class GeminiException(val code: Int, message: String) : IOException(message)
 
 /** The Gemini text API (generateContent), shared by translation and summaries. */
 object Gemini {
     const val BASE_URL = "https://generativelanguage.googleapis.com"
     private const val DEFAULT_RETRY_MS = 10_000L
+    private val JSON = "application/json; charset=utf-8".toMediaType()
 
     /** A model to use, with the thinking level that keeps it fast enough (null = model default). */
     data class Model(val id: String, val thinkingLevel: String?)
@@ -34,35 +43,52 @@ object Gemini {
             .toString()
     }
 
-    /** Sends [body] to [model] and returns the reply text. Throws [RateLimitedException] or [GeminiException]. */
-    suspend fun generate(baseUrl: String, apiKey: String, model: Model, body: String, readTimeoutMs: Int = 20_000): String =
-        withContext(Dispatchers.IO) {
-            val conn = URL("$baseUrl/v1beta/models/${model.id}:generateContent").openConnection() as HttpURLConnection
-            try {
-                conn.connectTimeout = 8_000
-                conn.readTimeout = readTimeoutMs
-                conn.requestMethod = "POST"
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                conn.setRequestProperty("x-goog-api-key", apiKey)
-                conn.outputStream.use { it.write(body.toByteArray()) }
-                val code = conn.responseCode
-                val response = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                    ?.use { it.readBytes().toString(Charsets.UTF_8) }.orEmpty()
-                when {
-                    code in 200..299 -> parseText(response)
-                    code == 429 -> {
-                        val retry = parseRetryDelayMs(response)
-                            ?: conn.getHeaderField("Retry-After")?.toLongOrNull()?.times(1000)
-                            ?: DEFAULT_RETRY_MS
-                        throw RateLimitedException(retry, parseError(response) ?: "Gemini rate limit reached")
-                    }
-                    else -> throw GeminiException(code, parseError(response) ?: "Gemini error (HTTP $code)")
-                }
-            } finally {
-                conn.disconnect()
-            }
+    /**
+     * Shared by everything that talks to Gemini, so that requests reuse one open connection:
+     * opening one takes several round trips to Google, which every caption used to wait for.
+     */
+    @Volatile var http: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.SECONDS) // Each request sets its own time limit.
+        .build()
+        internal set
+
+    /**
+     * The next request opens a new connection. The old one can be dead after an outage, or when
+     * the phone has switched to another network, without anybody noticing: OkHttp then goes on
+     * using it, and one request after the other times out.
+     */
+    fun reconnect() {
+        http = http.newBuilder().connectionPool(ConnectionPool()).build() // The old ones close after a while.
+    }
+
+    /**
+     * Sends [body] to [model] and returns the reply text. Throws [RateLimitedException] or
+     * [GeminiException], or another [IOException] if there is no reply within [timeoutMs].
+     */
+    suspend fun generate(baseUrl: String, apiKey: String, model: Model, body: String, timeoutMs: Long): String =
+        parseText(post("$baseUrl/v1beta/models/${model.id}:generateContent", apiKey, body, timeoutMs))
+
+    private suspend fun post(url: String, apiKey: String, body: String, timeoutMs: Long): String {
+        val call = http.newCall(request(url, apiKey, body))
+        call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+        return call.await { response ->
+            check(response)
+            response.body?.string().orEmpty()
         }
+    }
+
+    fun request(url: String, apiKey: String, body: String): Request =
+        Request.Builder().url(url).header("x-goog-api-key", apiKey).post(body.toRequestBody(JSON)).build()
+
+    /** Throws the matching exception if [response] is an error. */
+    fun check(response: Response) {
+        if (response.isSuccessful) return
+        val text = response.body?.string().orEmpty()
+        if (response.code != 429) throw GeminiException(response.code, parseError(text) ?: "Gemini error (HTTP ${response.code})")
+        val retry = parseRetryDelayMs(text) ?: response.header("Retry-After")?.toLongOrNull()?.times(1000) ?: DEFAULT_RETRY_MS
+        throw RateLimitedException(retry, parseError(text) ?: "Gemini rate limit reached")
+    }
 
     /**
      * Runs [call] with the first of [models] this key can use: a model that is not available
@@ -93,7 +119,8 @@ object Gemini {
         val json = JSONObject(response)
         val parts = json.optJSONArray("candidates")?.optJSONObject(0)
             ?.optJSONObject("content")?.optJSONArray("parts")
-            ?: throw IOException(
+            ?: throw GeminiException(
+                200,
                 json.optJSONObject("promptFeedback")?.optString("blockReason")
                     ?.takeIf { it.isNotEmpty() }?.let { "Gemini blocked this text ($it)" }
                     ?: "Gemini returned no text",
@@ -125,6 +152,25 @@ object Gemini {
         }
 }
 
+/**
+ * Runs the call on OkHttp's threads, where [read] turns the response into a result.
+ * Cancelling the coroutine cancels the request.
+ */
+suspend fun <T> Call.await(read: (Response) -> T): T = suspendCancellableCoroutine { continuation ->
+    continuation.invokeOnCancellation { cancel() }
+    fun fail(e: Throwable) {
+        val answered = e is GeminiException || e is RateLimitedException
+        if (e is IOException && !answered && !continuation.isCancelled) Gemini.reconnect()
+        continuation.resumeWithException(e)
+    }
+    enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) = fail(e)
+
+        override fun onResponse(call: Call, response: Response) =
+            runCatching { response.use(read) }.fold({ continuation.resume(it) }, ::fail)
+    })
+}
+
 /** Writes a summary of a transcript with Gemini. */
 class Summarizer(private val apiKey: String, private val baseUrl: String = Gemini.BASE_URL) {
 
@@ -132,7 +178,7 @@ class Summarizer(private val apiKey: String, private val baseUrl: String = Gemin
     suspend fun summarize(transcript: Transcript, languageName: String, now: Long = System.currentTimeMillis()): TranscriptSummary {
         val body = { model: Gemini.Model -> Gemini.requestBody(model, instruction(languageName), userText(transcript)) }
         val (_, text) = Gemini.withFallback(MODELS) { model ->
-            Gemini.generate(baseUrl, apiKey, model, body(model), readTimeoutMs = 120_000)
+            Gemini.generate(baseUrl, apiKey, model, body(model), timeoutMs = 120_000)
         }
         return TranscriptSummary(now, languageName, clean(text))
     }

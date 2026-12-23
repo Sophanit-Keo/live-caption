@@ -4,19 +4,19 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.future.asCompletableFuture
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
-import okio.ByteString.Companion.encodeUtf8
+import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -31,33 +31,6 @@ class LiveTranslateTest {
     private val client = OkHttpClient()
     private val executor = Executors.newSingleThreadExecutor()
     private val scope = CoroutineScope(SupervisorJob() + executor.asCoroutineDispatcher())
-
-    /** Server side of one WebSocket connection. */
-    private class FakeGemini : WebSocketListener() {
-        val received = LinkedBlockingQueue<JSONObject>()
-        @Volatile var socket: WebSocket? = null
-        val opened = LinkedBlockingQueue<Unit>()
-
-        override fun onOpen(webSocket: WebSocket, response: Response) {
-            socket = webSocket
-            opened.add(Unit)
-        }
-
-        override fun onMessage(webSocket: WebSocket, text: String) {
-            received.add(JSONObject(text))
-        }
-
-        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            webSocket.close(1000, null)
-        }
-
-        fun next(): JSONObject = received.poll(5, TimeUnit.SECONDS) ?: error("No message from the app")
-
-        /** Gemini sends JSON in binary frames. */
-        fun send(json: String) {
-            socket!!.send(json.encodeUtf8())
-        }
-    }
 
     private fun connection(): FakeGemini = FakeGemini().also {
         server.enqueue(MockResponse().withWebSocketUpgrade(it))
@@ -85,8 +58,8 @@ class LiveTranslateTest {
             log.add("ready")
         }
 
-        override fun onInputTranscript(session: LiveTranslateSession, text: String, interim: Boolean) {
-            log.add(if (interim) "interim:$text" else "input:$text")
+        override fun onInputTranscript(session: LiveTranslateSession, text: String, interim: Boolean, language: String?) {
+            log.add((if (interim) "interim" else "input") + (language?.let { "($it)" } ?: "") + ":$text")
         }
 
         override fun onOutputTranscript(session: LiveTranslateSession, text: String) {
@@ -125,10 +98,11 @@ class LiveTranslateTest {
         session.start()
 
         val setup = gemini.next().getJSONObject("setup")
-        assertEquals("models/gemini-3.5-live-translate-preview", setup.getString("model"))
+        assertEquals("models/gemini-4-live-translate", setup.getString("model"))
         assertTrue(setup.has("inputAudioTranscription"))
         assertTrue(setup.has("outputAudioTranscription"))
         val config = setup.getJSONObject("generationConfig")
+        assertFalse(config.has("speechConfig")) // Imitates each speaker's voice.
         assertEquals("AUDIO", config.getJSONArray("responseModalities").getString(0))
         val translation = config.getJSONObject("translationConfig")
         assertEquals("km", translation.getString("targetLanguageCode"))
@@ -155,7 +129,7 @@ class LiveTranslateTest {
         gemini.send("""{"serverContent":{"interimInputTranscription":{"text":"Hello wor"}}}""")
         assertEquals("interim:Hello wor", events.next())
         gemini.send("""{"serverContent":{"inputTranscription":{"text":"Hello world","languageCode":"en"}}}""")
-        assertEquals("input:Hello world", events.next())
+        assertEquals("input(en):Hello world", events.next())
         gemini.send("""{"serverContent":{"outputTranscription":{"text":"សួស្តីពិភពលោក"}}}""")
         assertEquals("output:សួស្តីពិភពលោក", events.next())
         gemini.send("""{"serverContent":{"interrupted":true}}""")
@@ -194,7 +168,7 @@ class LiveTranslateTest {
             log.add("reconnecting")
         }
 
-        override fun onInputTranscript(text: String, interim: Boolean) {
+        override fun onInputTranscript(text: String, interim: Boolean, language: String?) {
             log.add("input:$text")
         }
 
@@ -215,8 +189,41 @@ class LiveTranslateTest {
         fun next(): String = log.poll(5, TimeUnit.SECONDS) ?: error("No event")
     }
 
-    private fun manager(events: ManagerEvents) =
-        LiveTranslator(scope, { listener -> LiveTranslateSession(client, url, "km", listener) }, events)
+    /** The voice asked for by sessions of [manager]. */
+    @Volatile private var voiceName: String? = null
+
+    private fun manager(
+        events: ManagerEvents,
+        timing: LiveTranslator.Timing = LiveTranslator.Timing(),
+        canWait: Boolean = false,
+    ) = LiveTranslator(
+        scope,
+        { listener, model -> LiveTranslateSession(client, url, "km", listener, null, model, voiceName) },
+        events,
+        canWait,
+        timing,
+    )
+
+    /** Runs [block] where the manager wants to be called. */
+    private fun onScope(block: () -> Unit) {
+        scope.launch { block() }.asCompletableFuture().get(5, TimeUnit.SECONDS)
+    }
+
+    /** The model and voice in a setup message. */
+    private fun FakeGemini.setup(): Pair<String, String?> {
+        val setup = next().getJSONObject("setup")
+        val voice = setup.getJSONObject("generationConfig").optJSONObject("speechConfig")
+            ?.getJSONObject("voiceConfig")?.getJSONObject("prebuiltVoiceConfig")?.getString("voiceName")
+        return setup.getString("model").removePrefix("models/") to voice
+    }
+
+    /** Audio that can be told apart by its first byte. */
+    private fun chunk(id: Int) = ByteArray(3200).also { it[0] = id.toByte() }
+
+    private fun FakeGemini.nextChunkId(): Int {
+        val audio = next().getJSONObject("realtimeInput").getJSONObject("audio")
+        return Base64.getDecoder().decode(audio.getString("data"))[0].toInt()
+    }
 
     @Test
     fun firstConnectionRefusedIsFatal() {
@@ -224,8 +231,138 @@ class LiveTranslateTest {
         val events = ManagerEvents()
         manager(events).start()
         gemini.next()
-        gemini.socket!!.close(1008, "Quota exceeded")
-        assertEquals("fatal:Quota exceeded", events.next())
+        gemini.socket!!.close(1008, "API key not valid.")
+        assertEquals("fatal:API key not valid.", events.next())
+    }
+
+    @Test
+    fun modelThisKeyCantUseIsReplacedByTheNext() {
+        val first = connection()
+        val second = connection()
+        val events = ManagerEvents()
+        voiceName = "Kore"
+        val live = manager(events)
+        live.start()
+        assertEquals("gemini-4-live-translate" to "Kore", first.setup())
+        live.sendAudio(chunk(1))
+        first.socket!!.close(1008, "models/gemini-4-live-translate is not found for API version v1beta")
+        // The older model has no preset voices and would refuse one.
+        assertEquals("gemini-3.5-live-translate-preview" to null, second.setup())
+        second.ready()
+        assertEquals("connected", events.next())
+        live.stop()
+    }
+
+    @Test
+    fun withoutAnyUsableModelTheFirstReasonIsShown() {
+        val first = connection()
+        val second = connection()
+        val events = ManagerEvents()
+        manager(events).start()
+        first.next()
+        first.socket!!.close(1011, "You exceeded your current quota.")
+        second.next()
+        second.socket!!.close(1008, "Something about an old model.")
+        assertEquals("fatal:You exceeded your current quota.", events.next())
+    }
+
+    @Test
+    fun unreachableServerIsTriedAgainAtTheStart() {
+        val events = ManagerEvents()
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        val second = connection()
+        val live = manager(events)
+        live.start()
+        assertEquals("reconnecting", events.next())
+        second.next()
+        second.ready()
+        assertEquals("connected", events.next())
+        live.stop()
+    }
+
+    @Test
+    fun speechDuringAReconnectIsNotLost() {
+        val first = connection()
+        val second = connection()
+        val events = ManagerEvents()
+        val live = manager(events)
+        live.start()
+        first.next()
+        first.ready()
+        assertEquals("connected", events.next())
+        first.socket!!.close(1011, "Internal error")
+        assertEquals("reconnecting", events.next())
+        Thread.sleep(100) // The new session takes over right after that event.
+        for (i in 1..60) live.sendAudio(chunk(i))
+        second.next() // setup
+        second.ready()
+        assertEquals("connected", events.next())
+        live.sendAudio(chunk(61))
+        // The last five seconds, in order.
+        for (i in 11..61) assertEquals(i, second.nextChunkId())
+        live.stop()
+    }
+
+    @Test
+    fun longPauseClosesTheConnectionAndResumeOpensANewOne() {
+        val first = connection()
+        val second = connection()
+        val events = ManagerEvents()
+        val live = manager(events, LiveTranslator.Timing(pauseClosesAfterMs = 300))
+        live.start()
+        first.next()
+        first.ready()
+        assertEquals("connected", events.next())
+
+        // A short pause keeps it open.
+        scope.launch { live.pause() }
+        assertTrue(first.next().getJSONObject("realtimeInput").getBoolean("audioStreamEnd"))
+        scope.launch { live.resume() }
+        Thread.sleep(500)
+        live.sendAudio(chunk(1))
+        assertEquals(1, first.nextChunkId())
+
+        scope.launch { live.pause() }
+        assertTrue(first.next().getJSONObject("realtimeInput").getBoolean("audioStreamEnd"))
+        assertEquals(1000, first.closed.poll(5, TimeUnit.SECONDS))
+        assertNull(events.log.poll(200, TimeUnit.MILLISECONDS)) // Closing it is not an error.
+        live.sendAudio(chunk(2)) // Goes nowhere.
+        scope.launch { live.resume() }
+        assertEquals("reconnecting", events.next())
+        second.next()
+        second.ready()
+        assertEquals("connected", events.next())
+        live.stop()
+    }
+
+    @Test
+    fun newVoiceIsUsedAtOnce() {
+        val first = connection()
+        val second = connection()
+        val third = connection()
+        val events = ManagerEvents()
+        val live = manager(events)
+        live.start()
+        assertEquals(null, first.setup().second)
+        voiceName = "Charon"
+        scope.launch { live.renew() }.asCompletableFuture().get(5, TimeUnit.SECONDS) // Still connecting: a little later.
+        first.ready()
+        assertEquals("connected", events.next())
+        assertEquals("Charon", second.setup().second)
+        second.ready()
+        assertEquals("connected", events.next())
+
+        // While paused: once captions go on.
+        scope.launch { live.pause() }
+        assertTrue(second.next().getJSONObject("realtimeInput").getBoolean("audioStreamEnd"))
+        voiceName = "Kore"
+        scope.launch {
+            live.renew()
+            live.resume()
+        }
+        assertEquals("reconnecting", events.next())
+        assertEquals("Kore", third.setup().second)
+        live.stop()
     }
 
     @Test
@@ -289,6 +426,123 @@ class LiveTranslateTest {
         second.next() // reconnected after the first back-off second
         second.send("""{"setupComplete":{}}""")
         assertEquals("connected", events.next())
+        live.stop()
+    }
+
+    @Test
+    fun lostNetworkIsNoticedAtOnceAndLeftAsSoonAsItIsBack() {
+        val first = connection()
+        val events = ManagerEvents()
+        val live = manager(events, LiveTranslator.Timing(retryDelaysMs = listOf(60_000)))
+        live.start()
+        first.next()
+        first.ready()
+        assertEquals("connected", events.next())
+        onScope { live.networkLost() } // The server hasn't said anything.
+        assertEquals("reconnecting", events.next())
+
+        val second = connection()
+        onScope { live.networkBack() } // Doesn't wait for the next try, a minute later.
+        second.next()
+        second.ready()
+        assertEquals("connected", events.next())
+        onScope { live.networkBack() } // Nothing to do.
+        live.sendAudio(chunk(1))
+        assertEquals(1, second.nextChunkId())
+        live.stop()
+    }
+
+    @Test
+    fun anUnreachableServerIsTriedForAsLongAsItTakes() {
+        val first = connection()
+        repeat(12) { server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)) }
+        val back = connection()
+        val events = ManagerEvents()
+        val live = manager(events, LiveTranslator.Timing(retryDelaysMs = listOf(1, 5)))
+        live.start()
+        first.next()
+        first.ready()
+        assertEquals("connected", events.next())
+        onScope { live.networkLost() }
+        repeat(13) { assertEquals("reconnecting", events.next()) }
+        back.next()
+        back.ready()
+        assertEquals("connected", events.next())
+        live.stop()
+    }
+
+    @Test
+    fun aConnectionThatNeverGetsReadyIsGivenUp() {
+        val silent = connection() // Accepts the connection, but never answers.
+        val second = connection()
+        val events = ManagerEvents()
+        val live = manager(events, LiveTranslator.Timing(connectWithinMs = 300, retryDelaysMs = listOf(1)))
+        live.start()
+        silent.next()
+        assertEquals("reconnecting", events.next())
+        second.next()
+        second.ready()
+        assertEquals("connected", events.next())
+        assertNull("a ready one is left alone", events.log.poll(600, TimeUnit.MILLISECONDS))
+        live.stop()
+    }
+
+    @Test
+    fun withoutGeminiAtTheStartCaptionsCanWaitForIt() {
+        repeat(6) { server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)) }
+        val refusing = connection()
+        val accepting = connection()
+        val events = ManagerEvents()
+        val timing = LiveTranslator.Timing(retryDelaysMs = listOf(1), retryRefusedAfterMs = 200)
+        val live = manager(events, timing, canWait = true)
+        live.start()
+        repeat(6) { assertEquals("reconnecting", events.next()) }
+        refusing.next()
+        refusing.socket!!.close(1011, "You exceeded your current quota.")
+        // Out of quota with the best model; the next one is refused too.
+        accepting.next()
+        accepting.socket!!.close(1008, "Something about an old model.")
+        assertEquals("fatal:You exceeded your current quota.", events.next())
+
+        val later = connection()
+        onScope { live.retryLater() }
+        assertEquals("gemini-4-live-translate", later.setup().first) // The best one again.
+        later.ready()
+        assertEquals("connected", events.next())
+        live.stop()
+    }
+
+    @Test
+    fun aPauseAfterARefusalOpensOnlyOneConnection() {
+        val first = connection()
+        val events = ManagerEvents()
+        val live = manager(events, LiveTranslator.Timing(retryDelaysMs = listOf(1), retryRefusedAfterMs = 500))
+        live.start()
+        first.next()
+        first.ready()
+        assertEquals("connected", events.next())
+        val refusing = List(5) { connection() }
+        first.socket!!.close(1008, "Not now.")
+        refusing.forEach {
+            assertEquals("reconnecting", events.next())
+            it.next()
+            it.socket!!.close(1008, "Not now.")
+        }
+        assertEquals("fatal:Not now.", events.next())
+
+        val later = connection()
+        onScope {
+            live.retryLater()
+            live.pause()
+            live.resume()
+        }
+        assertEquals("reconnecting", events.next())
+        later.next()
+        later.ready()
+        assertEquals("connected", events.next())
+        val before = server.requestCount
+        assertNull(events.log.poll(1_000, TimeUnit.MILLISECONDS))
+        assertEquals(before, server.requestCount)
         live.stop()
     }
 

@@ -1,3 +1,13 @@
 <resources>
     <style name="Theme.LiveCaption" parent="Theme.Material3.DayNight.NoActionBar" />
+
+    <style name="Theme.LiveCaption.Invisible">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <!-- Up to Android 14, the theme colours the bars otherwise. -->
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
 </resources>

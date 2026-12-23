@@ -81,30 +81,23 @@ class LiveSpeechTest {
     }
 
     @Test
-    fun speechQueueCountsSentencesAlreadyInTheEngine() {
-        val q = SpeechQueue<String>(maxPending = 2) { it.isBlank() }
-        assertEquals(1f, q.rateFactor())
-        assertEquals(1.15f, q.rateFactor(alsoQueued = 1), 0.001f)
-        q.add("a")
-        assertEquals(1.3f, q.rateFactor(alsoQueued = 1), 0.001f)
-        assertEquals(1.3f, q.rateFactor(alsoQueued = 5), 0.001f) // capped
-    }
-
-    @Test
     fun topicGuidesBothGeminiEngines() {
         val km = TargetLanguage("km", null, "km")
-        val gemini = GeminiTranslator("k", "English (US)", km, topic = " a football match ")
+        val gemini = GeminiTranslator("k", "English (US)", km, style = TranslationStyle(" a football match "))
         val body = JSONObject(gemini.buildRequest(GeminiTranslator.MODELS[0], "goal", emptyList()))
         val instruction = body.getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text")
         assertTrue(instruction, instruction.contains("The speech comes from: a football match."))
 
-        assertNull(LiveTranslator.instructionFor("  ", "Khmer"))
-        val liveInstruction = LiveTranslator.instructionFor("a cooking show", "Khmer")!!
+        assertNull(LiveTranslator.instructionFor(TranslationStyle("  "), "Khmer"))
+        val style = TranslationStyle("a cooking show", Tone.CASUAL, listOf(Term("Angkor", "អង្គរ")))
+        val liveInstruction = LiveTranslator.instructionFor(style, "Khmer")!!
         val session = LiveTranslateSession(OkHttpClient(), "ws://localhost/", "km", NoopListener, liveInstruction)
         val setup = JSONObject(session.setupMessage()).getJSONObject("setup")
         val text = setup.getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text")
         assertTrue(text, text.startsWith("The audio is from: a cooking show."))
         assertTrue(text, text.contains("natural spoken Khmer"))
+        assertTrue(text, text.contains("casual, friendly language"))
+        assertTrue(text, text.contains("Always translate \"Angkor\" as \"អង្គរ\"."))
 
         val plain = JSONObject(LiveTranslateSession(OkHttpClient(), "ws://localhost/", "km", NoopListener).setupMessage())
         assertFalse(plain.getJSONObject("setup").has("systemInstruction"))
@@ -120,7 +113,7 @@ class LiveSpeechTest {
 
     private object NoopListener : LiveTranslateSession.Listener {
         override fun onReady(session: LiveTranslateSession) = Unit
-        override fun onInputTranscript(session: LiveTranslateSession, text: String, interim: Boolean) = Unit
+        override fun onInputTranscript(session: LiveTranslateSession, text: String, interim: Boolean, language: String?) = Unit
         override fun onOutputTranscript(session: LiveTranslateSession, text: String) = Unit
         override fun onAudio(session: LiveTranslateSession, pcm: ByteArray, sampleRate: Int) = Unit
         override fun onTurnComplete(session: LiveTranslateSession) = Unit

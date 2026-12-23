@@ -1,5 +1,6 @@
 package com.livecaption.app
 
+import android.util.Log
 import org.json.JSONObject
 import java.io.BufferedWriter
 import java.io.File
@@ -8,6 +9,7 @@ import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /** One finished caption line; times are milliseconds since the session started. */
 data class TranscriptLine(
@@ -211,6 +213,56 @@ class TranscriptWriter(file: File) : AutoCloseable {
 
     @Synchronized
     override fun close() = out.close()
+}
+
+/** Writes the transcript [info] into [store] while captions run. The files are used on a thread of its own. */
+class TranscriptRecorder(private val store: TranscriptStore, private val info: TranscriptInfo, private val clock: () -> Long) {
+    private val io = Executors.newSingleThreadExecutor()
+    private var writer: TranscriptWriter? = null
+    private val start = clock()
+
+    init {
+        CaptionState.currentTranscript.value = info.id
+        run("start") { writer = store.create(info) }
+    }
+
+    /** One finished line, with its translation if there is one; times are [clock] values. */
+    fun add(original: String, translation: String?, start: Long, end: Long, speaker: SpeakerInfo?) {
+        val line = TranscriptLine(
+            startMs = (start - this.start).coerceAtLeast(0),
+            endMs = (end - this.start).coerceAtLeast(0),
+            original = original.trim(),
+            translation = translation?.trim()?.takeIf { it.isNotEmpty() },
+            speaker = speaker?.id,
+            voice = speaker?.voice ?: VoiceType.UNKNOWN,
+        )
+        if (line.original.isEmpty() && line.translation == null) return
+        run("write") {
+            writer?.append(line)
+            CaptionState.transcriptVersion.value++
+        }
+    }
+
+    fun finish() {
+        val endedAt = System.currentTimeMillis()
+        run("finish") {
+            val writer = writer ?: return@run
+            writer.finish(endedAt)
+            if (writer.lineCount == 0) store.delete(info.id) // Nothing was said: don't keep an empty transcript.
+        }
+        run("finish") { CaptionState.transcriptVersion.value++ }
+        io.shutdown()
+        CaptionState.currentTranscript.compareAndSet(info.id, null)
+    }
+
+    /** Captions go on even if their transcript can't be saved. */
+    private fun run(what: String, work: () -> Unit) = io.execute {
+        try {
+            work()
+        } catch (e: Exception) {
+            Log.w("TranscriptRecorder", "Could not $what the transcript", e)
+        }
+    }
 }
 
 /** Plain-text and subtitle (.srt) versions of a transcript, for sharing and saving. */

@@ -135,11 +135,12 @@ data class SentenceSnapshot(
  * whole finished chunks ([commit]: a recognised utterance or a translation), as streaming
  * fragments ([append]: Gemini Live transcripts), or as a replaceable guess for the words being
  * spoken ([setPending]). Each can say who is speaking. After [resetAfterMs] of silence the
- * next text starts afresh.
+ * next text starts afresh. [spelled] gives the way to show a sentence, or the beginning of one, at this moment.
  */
 class SentenceBuffer(
     private val maxSentences: Int = 6,
-    private val resetAfterMs: Long = 8_000,
+    private val resetAfterMs: Long = RESET_AFTER_MS,
+    private val spelled: (String) -> String = { it },
     private val clock: () -> Long,
 ) {
     private val done = ArrayDeque<Sentence>()
@@ -193,9 +194,14 @@ class SentenceBuffer(
         pendingSpeaker = null
     }
 
+    /** The next text starts afresh, and what is here isn't on the screen any more. */
+    val isOver: Boolean get() = clock() - lastUpdate > resetAfterMs
+
     fun snapshot(): SentenceSnapshot {
-        val current = listOf(open.toString().trim(), pending).filter { it.isNotEmpty() }.joinToString(" ")
-        return SentenceSnapshot(done.toList(), current, current.length - pending.length, pendingSpeaker ?: openSpeaker)
+        val guess = spelled(pending)
+        val current = listOf(spelled(open.toString().trim()), guess).filter { it.isNotEmpty() }.joinToString(" ")
+        val finished = done.map { it.copy(text = spelled(it.text)) }.filter { it.text.isNotEmpty() }
+        return SentenceSnapshot(finished, current, current.length - guess.length, pendingSpeaker ?: openSpeaker)
     }
 
     private fun closeOpen() {
@@ -209,8 +215,11 @@ class SentenceBuffer(
     }
 
     private fun touch() {
-        val now = clock()
-        if (now - lastUpdate > resetAfterMs) clear()
-        lastUpdate = now
+        if (isOver) clear()
+        lastUpdate = clock()
+    }
+
+    companion object {
+        const val RESET_AFTER_MS = 8_000L
     }
 }

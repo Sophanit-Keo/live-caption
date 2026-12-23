@@ -51,6 +51,12 @@ data class TargetLanguage(val tag: String, val mlKit: String?, val live: String?
     /** Whether speech that Gemini recognized as [code] is already in this language. */
     fun isSpokenAs(code: String): Boolean = languageOf(code) == languageOf(live ?: tag)
 
+    /**
+     * What Gemini Live has to be told about the language of its own transcript. It writes down what its voice says,
+     * and takes Khmer for Thai now and then: the captions then have Thai letters. Null: it doesn't need to be told.
+     */
+    val transcriptCode: String? get() = if (tag == KHMER) VOICE_TAGS[KHMER] else null
+
     /** Locale for showing the language's name. */
     val locale: Locale get() = Locale.forLanguageTag(live ?: tag)
 

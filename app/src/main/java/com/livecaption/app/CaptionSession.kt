@@ -111,9 +111,16 @@ class CaptionSession(private val host: Host, parent: CoroutineScope, languages: 
     private var limited = false
     val isSpeaking: Boolean get() = narrator?.isSpeaking == true
 
+    /** Gemini Live writes some Khmer words down in Thai letters: they are replaced. */
+    private val spelling =
+        if (engine != TranslationEngine.LIVE) null
+        else KhmerCorrector.of(target, prefs.translationStyle(), prefs.geminiApiKey, host.geminiKey, textUrl(), clock)
+            ?.let { KhmerSpelling(scope, clock, it::correct, ::showCorrected) { e -> Log.w(TAG, "Not corrected", e) } }
+
     // What is on screen.
     private val original = SentenceBuffer(clock = clock)
-    private val translated = SentenceBuffer(clock = clock)
+    private val translated = SentenceBuffer(clock = clock, spelled = ::spelled)
+    private var renderedAt = Long.MIN_VALUE / 2
     private val captionTimer = CaptionScheduler(scope, clock)
 
     /** The newest piece of [translated] was said like that: it needed no translation. */
@@ -417,7 +424,7 @@ class CaptionSession(private val host: Host, parent: CoroutineScope, languages: 
         partialSpeaker = SpeakerInfo(null, voice).takeIf { voice != VoiceType.UNKNOWN }
         original.setPending(text, partialSpeaker)
         pipeline?.submitPartial(text, voice)
-        render()
+        renderOriginal()
     }
 
     private fun onFinal(raw: String, speaker: SpeakerInfo, end: Long) {
@@ -437,7 +444,7 @@ class CaptionSession(private val host: Host, parent: CoroutineScope, languages: 
             waiting.addLast(said)
             p.submitFinal(said.text, said.speaker.voice)
         }
-        render()
+        renderOriginal()
     }
 
     /** The next [count] of the sentences [waiting], which were translated together. */
@@ -508,7 +515,9 @@ class CaptionSession(private val host: Host, parent: CoroutineScope, languages: 
         val translator = LiveTranslator(
             scope,
             { listener, model ->
-                LiveTranslateSession(client, url, t.live!!, listener, instruction, model, prefs.voiceChoice.livePreset)
+                LiveTranslateSession(
+                    client, url, t.live!!, listener, instruction, model, prefs.voiceChoice.livePreset, t.transcriptCode,
+                )
             },
             liveEvents,
             canWait = hasBackup || isChange,
@@ -620,6 +629,7 @@ class CaptionSession(private val host: Host, parent: CoroutineScope, languages: 
                 original.setPending(text, speaker)
             } else {
                 if (language != null) spoken.heard(language, text)
+                spelling?.heard(text)
                 original.append(text, speaker)
                 // Gemini keeps quiet about what is said in the language it translates into.
                 if (language != null && target?.isSpokenAs(language) == true) showTranslated(text, speaker, untranslated = true)
@@ -627,11 +637,12 @@ class CaptionSession(private val host: Host, parent: CoroutineScope, languages: 
                 liveInput.append(text)
                 if (liveInput.length > MAX_LIVE_SEGMENT_CHARS) flushLiveSegment()
             }
-            render()
+            renderOriginal()
         }
 
         override fun onOutputTranscript(text: String) {
             backup?.geminiTranslated()
+            spelling?.append(text)
             liveOutput.append(text)
             // Show the words when the voice says them, not seconds earlier.
             val delayMs = if (host.isVoiceAllowed && prefs.syncCaptions) narrator?.lagMs ?: 0 else 0
@@ -667,6 +678,7 @@ class CaptionSession(private val host: Host, parent: CoroutineScope, languages: 
         }
 
     private fun endLiveTurn() {
+        spelling?.endSentence()
         flushLiveSegment()
         original.endSegment()
         showTranslation { endSegment() }
@@ -684,10 +696,21 @@ class CaptionSession(private val host: Host, parent: CoroutineScope, languages: 
         val voice = VoiceType.fromPitch(livePitch.take())
         if (liveInput.isBlank() && liveOutput.isBlank()) return
         val now = clock()
-        record(Said(liveInput.toString(), SpeakerInfo(null, voice), liveSegmentStart ?: now, now), liveOutput.toString())
+        val start = liveSegmentStart ?: now
+        val translation = liveOutput.toString()
+        record(Said(liveInput.toString(), SpeakerInfo(null, voice), start, now), spelled(translation))
+        spelling?.keep(translation) { transcript?.correct(start, it) }
         liveInput.setLength(0)
         liveOutput.setLength(0)
         liveSegmentStart = null
+    }
+
+    /** What Gemini Live wrote, as it can be shown at this moment. */
+    private fun spelled(text: String): String = spelling?.shown(text) ?: text
+
+    /** Some of the words are spelled right now: also those that are still on the screen. */
+    private fun showCorrected() {
+        if (!isConnecting) renderTranslation()
     }
 
     // endregion
@@ -831,12 +854,27 @@ class CaptionSession(private val host: Host, parent: CoroutineScope, languages: 
     /** Changes the translation shown, in order with those that wait for their turn in the voice. */
     private fun showTranslation(delayMs: Long = 0, change: SentenceBuffer.() -> Unit) = captionTimer.post(delayMs) {
         translated.change()
+        renderTranslation()
+    }
+
+    /** The captions haven't changed for so long that the overlay has cleared them. What was there doesn't come back. */
+    private val areGone: Boolean get() = clock() - renderedAt > STILL_ON_SCREEN_MS
+
+    /** There are new words, or only the sentence before the pause has ended or is corrected. */
+    private fun renderTranslation() {
+        if (!areGone || !translated.isOver) render()
+    }
+
+    /** Somebody speaks. After a pause, that isn't translated yet. */
+    private fun renderOriginal() {
+        if (areGone) translated.clear()
         render()
     }
 
     private fun render() {
         if (!started) return
         val overlay = host.overlay ?: return
+        renderedAt = clock()
         val source = original.snapshot()
         val translation = translated.snapshot()
         when {
@@ -888,7 +926,8 @@ class CaptionSession(private val host: Host, parent: CoroutineScope, languages: 
         /** A sentence that ended longer ago than this isn't on screen any more, or not for long. */
         private const val STILL_ON_SCREEN_MS = 8_000L
 
-        /** Where Gemini Live is, for a key. (Tests have their own.) */
+        /** Where Gemini Live is, for a key, and where its text models are. (Tests have their own.) */
         internal var liveUrl: (apiKey: String) -> String = LiveTranslator::url
+        internal var textUrl: () -> String = { Gemini.BASE_URL }
     }
 }

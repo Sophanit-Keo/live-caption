@@ -258,6 +258,81 @@ class GeminiTranslatorTest {
         withTimeout(2_000) { job.cancelAndJoin() }
     }
 
+    private fun userText(body: JSONObject) =
+        body.getJSONArray("contents").getJSONObject(0).getJSONArray("parts").getJSONObject(0).getString("text")
+
+    @Test
+    fun thaiLettersInKhmerAreCorrected() = runBlocking {
+        val t = prepared()
+        server.enqueue(reply("ខ្ញុំចង់ទៅ ตลาด។"))
+        server.enqueue(reply("ខ្ញុំចង់ទៅផ្សារ។"))
+        assertEquals("ខ្ញុំចង់ទៅផ្សារ។", t.translate("I want to go to the market."))
+        takeJson()
+        val (path, body) = takeJson()
+        assertTrue(path, "gemini-3.5-flash-lite" in path)
+        val question = userText(body)
+        assertTrue(question, "I want to go to the market.\n\n" in question)
+        assertTrue(question, question.endsWith("Correct this caption:\nខ្ញុំចង់ទៅ ตลาด។"))
+        assertTrue(body.getJSONObject("systemInstruction").toString().contains("all in Khmer script"))
+
+        // Without an answer, and in drafts, which are soon replaced, the letters are.
+        server.enqueue(reply("ខ្ញុំចង់ទៅ ตลาด។"))
+        server.enqueue(error(500, "Internal error"))
+        server.enqueue(reply("I can't do that."))
+        assertEquals("ខ្ញុំចង់ទៅ តលាត។", t.translate("I want to go to the market."))
+        repeat(3) { takeJson() }
+        server.enqueue(reply("ខ្ញុំចង់ទៅ ตลาด"))
+        assertEquals("ខ្ញុំចង់ទៅ តលាត", t.translate("I want to go to the", draft = true))
+        takeJson()
+        assertEquals(7, server.requestCount)
+
+        // A slow answer isn't worth the wait.
+        server.enqueue(reply("ខ្ញុំចង់ទៅ ตลาด។"))
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        val start = System.nanoTime()
+        assertEquals("ខ្ញុំចង់ទៅ តលាត។", t.translate("I want to go to the market."))
+        assertTrue(System.nanoTime() - start < 5_000_000_000)
+    }
+
+    @Test
+    fun otherLettersStayWhereTheyBelong() = runBlocking {
+        val thai = TargetLanguage("th", "th", "th")
+        server.enqueue(reply("ฉันอยากไปตลาด"))
+        assertEquals("ฉันอยากไปตลาด", translator(thai).translate("I want to go to the market"))
+        val ownWords = TranslationStyle(terms = TranslationStyle.parseTerms("Thai Rath = ไทยรัฐ"))
+        server.enqueue(reply("សារព័ត៌មាន ไทยรัฐ"))
+        assertEquals("the user wants them", "សារព័ត៌មាន ไทยรัฐ", translator(style = ownWords).translate("The Thai Rath newspaper"))
+        assertEquals(2, server.requestCount)
+    }
+
+    /** Gemini Live has only shown that the key works for its own model. */
+    @Test
+    fun theFirstCorrectionFindsOutWhichModelTheKeyCanUse() = runBlocking {
+        val key = GeminiTranslator.Key()
+        val corrector = KhmerCorrector("my-key", key, server.url("/").toString().trimEnd('/')) { now }
+        server.enqueue(error(404, "models/gemini-3.5-flash-lite is not found"))
+        server.enqueue(reply("បាទ។"))
+        assertEquals("បាទ។", corrector.correct("บาท។", ""))
+        repeat(2) { takeJson() }
+        assertTrue(key.isChecked)
+        server.enqueue(reply("ពេល។"))
+        assertEquals("ពេល។", corrector.correct("เพล។", "Time."))
+        val (path, body) = takeJson()
+        assertTrue(path, "gemini-flash-latest" in path)
+        assertTrue(userText(body).startsWith("What the voice was translating"))
+
+        val unknown = GeminiTranslator.Key()
+        server.enqueue(error(429, "Quota").setHeader("Retry-After", "20"))
+        val e = assertThrows(RateLimitedException::class.java) {
+            runBlocking { KhmerCorrector("my-key", unknown, server.url("/").toString().trimEnd('/')) { now }.correct("บาท។", "") }
+        }
+        assertEquals(20_000L, e.retryAfterMs)
+        takeJson()
+        server.enqueue(reply("បាទ។")) // The other model has limits of its own.
+        KhmerCorrector("my-key", unknown, server.url("/").toString().trimEnd('/')) { now }.correct("บาท។", "")
+        assertTrue(takeJson().first.contains("gemini-flash-latest"))
+    }
+
     @Test
     fun theUsersWishesReachTheModel() {
         val style = TranslationStyle(

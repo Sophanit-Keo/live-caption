@@ -70,7 +70,8 @@ data class Transcript(
 /**
  * Saved transcripts: one JSON-lines file per session in [dir], appended as captions arrive
  * (so nothing is lost if the app is killed). Records: one "session" header, then "line"
- * records, optional "summary" records (the newest wins) and an "end" record.
+ * records, "correction" records with a better translation for the line that started at that
+ * time, optional "summary" records (the newest wins) and an "end" record.
  */
 class TranscriptStore(private val dir: File) {
 
@@ -129,6 +130,10 @@ class TranscriptStore(private val dir: File) {
                     speaker = if (json.has("speaker")) json.optInt("speaker") else null,
                     voice = VoiceType.fromName(json.optString("voice")),
                 )
+                "correction" -> {
+                    val at = lines.indexOfLast { it.startMs == json.optLong("start") }
+                    if (at >= 0) lines[at] = lines[at].copy(translation = json.optString("translation"))
+                }
                 "summary" -> summary = TranscriptSummary(json.optLong("createdAt"), json.optString("language"), json.optString("text"))
                 "end" -> endedAt = json.optLong("endedAt")
             }
@@ -206,6 +211,10 @@ class TranscriptWriter(file: File) : AutoCloseable {
         lineCount++
     }
 
+    /** The line that started at [startMs] is better translated like this. */
+    fun correct(startMs: Long, translation: String) =
+        write(JSONObject().put("type", "correction").put("start", startMs).put("translation", translation))
+
     fun finish(endedAt: Long) {
         write(JSONObject().put("type", "end").put("endedAt", endedAt))
         close()
@@ -229,8 +238,8 @@ class TranscriptRecorder(private val store: TranscriptStore, private val info: T
     /** One finished line, with its translation if there is one; times are [clock] values. */
     fun add(original: String, translation: String?, start: Long, end: Long, speaker: SpeakerInfo?) {
         val line = TranscriptLine(
-            startMs = (start - this.start).coerceAtLeast(0),
-            endMs = (end - this.start).coerceAtLeast(0),
+            startMs = sinceStart(start),
+            endMs = sinceStart(end),
             original = original.trim(),
             translation = translation?.trim()?.takeIf { it.isNotEmpty() },
             speaker = speaker?.id,
@@ -242,6 +251,14 @@ class TranscriptRecorder(private val store: TranscriptStore, private val info: T
             CaptionState.transcriptVersion.value++
         }
     }
+
+    /** A better [translation] for the line that was added with this [start]. */
+    fun correct(start: Long, translation: String) = run("correct") {
+        writer?.correct(sinceStart(start), translation.trim())
+        CaptionState.transcriptVersion.value++
+    }
+
+    private fun sinceStart(time: Long) = (time - start).coerceAtLeast(0)
 
     fun finish() {
         val endedAt = System.currentTimeMillis()
